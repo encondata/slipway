@@ -285,3 +285,27 @@ async def test_import_a_public_repository(admin_client, monkeypatch):
         actions = [e.action for e in (await db.scalars(select(AuditEvent))).all()]
         assert actions.count("repos.import") == 2
     assert "Add by URL" in (await admin_client.get("/repositories")).text
+
+
+async def test_pinned_image_deploy_reuses_the_running_digest():
+    """A migration pins the commit the old host runs; for an image that is the recorded digest, and the registry
+    isn't asked (no fake registry here: the guard fails the test on any registry request)."""
+    digest = "sha256:" + "5e" * 32
+    first = await _seed_image_instance()
+    async with get_sessionmaker()() as db:
+        done = await db.get(Deployment, first)
+        done.status, done.commit_sha = "succeeded", digest.removeprefix("sha256:")[:40]
+        done.options = {"image_digest": digest}
+        dep = Deployment(instance_id=done.instance_id, branch="latest", log="", steps=deployer.new_steps(done.instance),
+                         options={"pin_commit": done.commit_sha})
+        db.add(dep)
+        await db.commit()
+        dep_id = dep.id
+    remote = FakeRemote()
+    await deployer.run_deployment(dep_id, connect=_connect(remote), github=FakeGitHub)
+    async with get_sessionmaker()() as db:
+        dep = await db.get(Deployment, dep_id)
+        assert dep.status == "succeeded", dep.log
+        assert dep.options["image_digest"] == digest and "the image the instance runs now" in dep.log
+    upload = next(v for k, v in remote.files.items() if k.endswith(".tar.gz"))
+    assert _dockerfile_in(upload).splitlines()[-1] == f"FROM docker.io/linuxserver/jellyfin@{digest}"

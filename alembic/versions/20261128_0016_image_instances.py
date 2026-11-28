@@ -1,7 +1,7 @@
 """image instances: instances.image, repository_id nullable for them
 
-Revision ID: 0015
-Revises: 0014
+Revision ID: 0016
+Revises: 0015
 Create Date: 2026-11-28 10:00:00.000000
 """
 from collections.abc import Sequence
@@ -9,8 +9,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '0015'
-down_revision: str | None = '0014'
+revision: str = '0016'
+down_revision: str | None = '0015'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -27,7 +27,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     conn = op.get_bind()
     if conn.execute(sa.text("SELECT 1 FROM instances WHERE build_source = 'image' LIMIT 1")).first():
-        raise RuntimeError("Delete the instances of container images before downgrading below 0015")
+        raise RuntimeError("Delete the instances of container images before downgrading below 0016")
     with op.batch_alter_table('instances', schema=None) as batch_op:
         batch_op.drop_constraint(batch_op.f('ck_instances_image'), type_='check')
         batch_op.drop_constraint(batch_op.f('ck_instances_source'), type_='check')
