@@ -1243,6 +1243,10 @@ async def _start_run(db: AsyncSession, *, branch: str, sha: str, actor: User, re
     host = await verified_host(db, ident, actor=actor, request=request)
     if await deployment_active(db):
         raise UpdateError(409, MSG_DEPLOYMENT_RUNNING)
+    from slipway.services import self_move  # it imports this module
+
+    if (moving := self_move.busy()) is not None:
+        raise UpdateError(409, moving)
     folder = state["dir"]
     target = ssh.SSHTarget.from_host(host)
     await db.commit()

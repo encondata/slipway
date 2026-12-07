@@ -126,6 +126,7 @@
         </dl>
         <div class="callout warning">{{ icon("shield") }}<div><strong>{{ config.host_name or "This host" }} is Slipway's own server.</strong> Anyone who can create or deploy instances on it is root on Slipway itself.
           {% if config.exposed_roles %}Roles that can: {% for role in config.exposed_roles %}<code>{{ role }}</code>{{ ", " if not loop.last }}{% endfor %}.{% endif %}</div></div>
+        <div class="row"><a class="btn" href="/updates/move">{{ icon("arrow-right", "i-sm") }} Move Slipway to another host</a></div>
         {% endif %}
       {% endif %}
     </div>

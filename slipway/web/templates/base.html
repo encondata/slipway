@@ -87,6 +87,8 @@
       </div>
     </header>
     <main class="content{% block content_class %}{% endblock %}">
+      {% set moving_reason = moving() %}
+      {% if moving_reason %}<div class="callout warning" role="status" style="margin-bottom: 16px">{{ icon("lock") }}<div>{{ moving_reason }}.{% if auth.can(Perm.UPDATES_RUN) %} <a href="/updates/move">See the move</a>{% endif %}</div></div>{% endif %}
       {% block content %}{% endblock %}
     </main>
   </div>

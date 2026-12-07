@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% from "_macros.html" import icon, empty %}
+{% macro mb(kb) -%}{{ (kb / 1024)|round(1) }} MB{%- endmacro %}
+{% block title %}Move Slipway{% endblock %}
+{% block content %}
+{% set m = move.move or {} %}
+<div class="page-head">
+  <div>
+    <h1>Move Slipway</h1>
+    <p class="lede">Move Slipway, with its database, settings and stored snapshots, to another host it manages.</p>
+  </div>
+  <span class="spacer"></span>
+  <a class="btn" href="/updates">{{ icon("arrow-right", "i-sm") }} Updates</a>
+</div>
+
+{% if m %}
+<section class="card"{% if move.running %} data-poll-reload="3000"{% endif %}>
+  <div class="card-head"><span class="head-icon accent">{{ icon("terminal", "i-lg") }}</span>
+    <div><h2>{% if m.status == "arrived" %}Moved here{% else %}Move to {{ m.target_host_name or "another host" }}{% endif %}</h2>
+      <p>{{ m.source_host_name or "?" }}:<span class="mono">{{ m.source_dir }}</span> to {{ m.target_host_name or "?" }}:<span class="mono">{{ m.dir }}</span>{% if m.by_name %}, started by {{ m.by_name }}{% endif %}{% if m.started_at|from_iso %} {{ m.started_at|from_iso|timeago }}{% endif %}</p></div>
+    <span class="spacer"></span>
+    {% set label, cls = {
+      "running": ("Moving", "warning spin"), "failed": ("Failed", "error"), "moved": ("Moved", "success"),
+      "arrived": ("Arrived", "success"), "interrupted": ("Interrupted", "error"), "released": ("Used again", ""),
+    }.get(m.status, ("Unknown", "")) %}
+    <span class="badge {{ cls }}">{{ label }}</span>
+  </div>
+  <div class="card-body stack" style="gap: 14px">
+    <ol class="update-steps" aria-label="Steps">
+      {% for s in move.steps %}
+      <li class="update-step {{ {'done': 'done', 'running': 'active', 'failed': 'failed'}.get(s.state, '') }}"><b aria-hidden="true"></b><span>{{ s.label }}</span></li>
+      {% endfor %}
+    </ol>
+    {% if m.message %}
+    <div class="callout {{ 'success' if m.status in ('moved', 'arrived') else ('error' if m.status in ('failed', 'interrupted') else '') }}" role="status">{{ icon("info") }}<div>{{ m.message }}</div></div>
+    {% endif %}
+    {% if m.status == "moved" %}
+    <p class="muted">Point your reverse proxy or DNS at the new host. <code>SLIPWAY_BASE_URL</code> is unchanged, so sign-ins keep working once the address people use reaches the new host.</p>
+    {% endif %}
+    {% if m.log %}<pre class="log" aria-label="Move log">{{ m.log|join("\n") }}</pre>{% endif %}
+    {% if move.can_release %}
+    <div class="row wrap">
+      <button class="btn btn-danger" type="button" data-api="POST /api/v1/updates/move/release" data-then="reload"
+        data-confirm="Use this copy of Slipway again? Stop the copy on {{ m.target_host_name or 'the other host' }} first: two copies would manage the same hosts. Anything done there since the move is not here.">{{ icon("restart", "i-sm") }} Use this copy again</button>
+    </div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+{% if not move.running and m.status not in ("moved",) and not (m.status == "interrupted" and m.hold) %}
+<section class="card">
+  <div class="card-head"><span class="head-icon accent">{{ icon("hosts", "i-lg") }}</span>
+    <div><h2>Where to</h2><p>Slipway checks both hosts before anything changes.</p></div></div>
+  <div class="card-body stack" style="gap: 14px">
+    {% if not in_docker %}
+    <div class="callout">{{ icon("info") }}<div>Slipway isn't running in Docker here, so it can't move itself.</div></div>
+    {% elif not config %}
+    <div class="callout">{{ icon("info") }}<div>Choose the server Slipway runs on, on the <a href="/updates">Updates page</a>, first. The move starts from there.</div></div>
+    {% elif not hosts %}
+    <div class="callout">{{ icon("info") }}<div>Add the new server as a host and check it, so Slipway pins its key. {% if auth.can(Perm.HOSTS_READ) %}<a href="/hosts">Go to Hosts</a>{% endif %}</div></div>
+    {% else %}
+    <form class="stack" style="gap: 12px" method="get" action="/updates/move">
+      <div class="form-grid">
+        <div class="field">
+          <label for="mv-host">New host</label>
+          <select class="input" id="mv-host" name="host" required>
+            {% if not chosen %}<option value="" selected disabled>Choose a host</option>{% endif %}
+            {% for h in hosts %}<option value="{{ h.id }}" {{ 'selected' if chosen and chosen.id == h.id }}>{{ h.name }} ({{ h.username }}@{{ h.address }})</option>{% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="mv-dir">Install folder</label>
+          <input class="input mono" id="mv-dir" name="dir" value="{{ folder }}" placeholder="{{ '~/slipway-server' }}" autocomplete="off" spellcheck="false">
+          <span class="help muted">New or empty, and writable by the host's SSH user. Empty means <code>slipway-server</code> in that user's home folder.</span>
+        </div>
+        <div class="field">
+          <label for="mv-port">Port</label>
+          <input class="input mono" id="mv-port" name="port" value="{{ port }}" inputmode="numeric" placeholder="Same as now" autocomplete="off">
+          <span class="help muted">The port Slipway answers on there, for the reverse proxy. Empty keeps <code>SLIPWAY_PORT</code>.</span>
+        </div>
+      </div>
+      <div class="row"><button class="btn" type="submit">{{ icon("search") }} Check</button></div>
+    </form>
+    {% if refusal %}
+    <div class="callout error">{{ icon("alert") }}<div>{{ refusal }}</div></div>
+    {% endif %}
+    {% if checked %}
+    <h3>Ready to move</h3>
+    <dl class="kv">
+      <dt>{{ icon("hosts", "i-sm") }} From</dt><dd>{{ checked.source_host_name }}: <span class="mono">{{ checked.source_dir }}</span></dd>
+      <dt>{{ icon("hosts", "i-sm") }} To</dt><dd>{{ checked.target_host_name }}: <span class="mono">{{ checked.dir }}</span></dd>
+      <dt>{{ icon("globe", "i-sm") }} New address</dt><dd class="mono">{{ checked.address }}</dd>
+      <dt>{{ icon("commit", "i-sm") }} Version</dt><dd class="mono">{{ checked.commit[:7] }} on {{ checked.branch }}</dd>
+      <dt>{{ icon("database", "i-sm") }} Database</dt><dd>{{ mb(checked.db_bytes // 1024) }}</dd>
+      <dt>{{ icon("package", "i-sm") }} Stored snapshots</dt><dd>{{ mb(checked.files_kb) }}</dd>
+    </dl>
+    {% for w in checked.warnings %}<div class="callout warning">{{ icon("alert") }}<div>{{ w }}</div></div>{% endfor %}
+    <div>
+      <strong>What happens</strong>
+      <ol class="update-plan">
+        <li>Slipway clones this version on {{ checked.target_host_name }}, copies <code>.env</code> and builds the image there while it keeps working here.</li>
+        <li>It pauses: changes are refused and nothing runs in the background. The database and the stored snapshots are copied. The bigger they are, the longer this takes.</li>
+        <li>It starts on {{ checked.target_host_name }} and waits until it is healthy. If anything fails up to here, what was made there is removed and Slipway carries on here.</li>
+        <li>This copy stops 20 seconds later. Then point your reverse proxy or DNS at {{ checked.address }}.</li>
+      </ol>
+    </div>
+    <div class="row wrap">
+      <button class="btn btn-primary" type="button" data-api="POST /api/v1/updates/move"
+        data-body='{{ {"host_id": checked.target_host_id, "dir": checked.dir, "port": checked.port}|tojson }}' data-then="reload"
+        data-confirm="Move Slipway to {{ checked.target_host_name }}? Slipway pauses while its data is copied, and this copy stops once the new one is healthy.">{{ icon("rocket", "i-sm") }} Move Slipway</button>
+    </div>
+    {% endif %}
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

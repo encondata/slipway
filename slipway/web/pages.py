@@ -56,7 +56,7 @@ from slipway.models import (
 )
 from slipway.services import analytics as deploy_analytics
 from slipway.schemas import BackupOut, SnapshotOut, provider_account_out, seeding_needs_download
-from slipway.services import cloudflare, data, deployer, do_rules, environments, host_metrics, machines, migrate, provisioning, registry, snapshots, ssh, switchyard, updates
+from slipway.services import cloudflare, data, deployer, do_rules, environments, host_metrics, machines, migrate, provisioning, registry, self_move, snapshots, ssh, switchyard, updates
 from slipway.services import hosts as host_rules
 from slipway.services import provider_accounts as accounts_service
 from slipway.services.auth import AuthContext
@@ -145,6 +145,8 @@ def asset_version() -> str:
 templates.env.globals.update(Perm=Perm, version=__version__, asset_version=asset_version)
 # Links to GitHub, built only from a validated owner/repo and a 40-hex sha (None otherwise).
 templates.env.globals.update(commit_url=updates.commit_url)
+# Why Slipway refuses changes (it is moving to another host, or moved away from this one), or None.
+templates.env.globals.update(moving=self_move.frozen)
 
 
 # ------------------------------------------------------------- OAuth errors
@@ -2446,6 +2448,38 @@ async def updates_page(request: Request, db: DB, ctx: PageAuth, run: str = "") -
     return await render(
         request, db, "updates.html", ctx, ov=ov, hosts=hosts, run_id=run_id, selected_run=selected,
         steps=steps, switch_reason=switch_reason(ov), branch_names=branch_names,
+    )
+
+
+@router.get("/updates/move")
+async def update_move_page(
+    request: Request, db: DB, ctx: PageAuth, host: str = "", dir: str = "", port: str = ""
+) -> HTMLResponse:
+    """Move Slipway to another host it manages. With ``host`` (and ``dir``), both hosts are checked first."""
+    need(ctx, Perm.UPDATES_RUN)
+    state = await updates.load_state(db)
+    config = state if updates.configured(state) else None
+    move = await self_move.overview(db)
+    source_id = config["host_id"] if config else None
+    hosts = [h for h in (await db.scalars(select(Host).order_by(Host.name))).all()
+             if h.is_pinned and str(h.id) != source_id]
+    checked: dict[str, Any] | None = None
+    refusal: str | None = None
+    chosen = next((h for h in hosts if str(h.id) == host), None)
+    folder = dir.strip() or None
+    port_number = int(port) if port.strip().isdigit() and 0 < int(port) < 65536 else None
+    if port.strip() and port_number is None:
+        refusal = "The port must be a number from 1 to 65535"
+    elif chosen is not None and not move["running"]:
+        try:
+            checked = (await self_move.plan(db, host_id=chosen.id, target_dir=folder, port=port_number)).summary()
+        except updates.UpdateError as exc:
+            refusal = exc.detail
+        except ssh.SSHError as exc:
+            refusal = updates.redact(ssh.clip(str(exc), 1000))
+    return await render(
+        request, db, "update_move.html", ctx, config=config, move=move, hosts=hosts, chosen=chosen,
+        folder=folder or "", port=port.strip(), checked=checked, refusal=refusal, in_docker=updates.in_docker(),
     )
 
 

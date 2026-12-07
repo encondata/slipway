@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,7 +28,7 @@ from slipway.db.base import Base
 from slipway.db.session import dispose_engine, get_sessionmaker, init_engine
 from slipway.services import backup_store, renewals, snapshots
 from slipway.services import do_lb as _do_lb  # noqa: F401  (importing it registers the do_lb traffic backend)
-from slipway.services import provisioning, updates
+from slipway.services import provisioning, self_move, updates
 from slipway.services.deployer import runner
 from slipway.services.host_metrics import retention_forever
 from slipway.services.hosts import poll_hosts_forever
@@ -106,22 +105,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # A folder Slipway can't write is logged and answers 503 on the snapshot endpoints; deploys are unaffected.
     await snapshots.prepare_storage()
     await provisioning.runner.recover_interrupted()
-    poller = asyncio.create_task(poll_hosts_forever(), name="host-poller")
-    sweeper = asyncio.create_task(snapshots.sweep_forever(), name="snapshot-sweeper")  # expired locked imports
-    # Load balancer certificates due within 30 days (phase 4 §15.12); off when SLIPWAY_CERT_RENEW_INTERVAL is 0.
-    renewer = asyncio.create_task(renewals.run_forever(), name="certificate-renewals")
-    update_checker = asyncio.create_task(updates.check_forever(), name="update-checker")
-    update_runs = asyncio.create_task(updates.reconcile_forever(), name="update-runs")
-    host_history = asyncio.create_task(retention_forever(), name="host-history")
+    # A copy of Slipway that moved to another host stays frozen: no loops, no changes (self_move).
+    await self_move.recover()
+    if self_move.frozen():
+        log.warning("%s", self_move.frozen())
+    self_move.start_loops({
+        "host-poller": poll_hosts_forever,
+        "snapshot-sweeper": snapshots.sweep_forever,  # expired locked imports
+        # Load balancer certificates due within 30 days (phase 4 §15.12); off when SLIPWAY_CERT_RENEW_INTERVAL is 0.
+        "certificate-renewals": renewals.run_forever,
+        "update-checker": updates.check_forever,
+        "update-runs": updates.reconcile_forever,
+        "host-history": retention_forever,
+    })
     log.info("Slipway %s started (%s)", __version__, get_settings().env)
     try:
         yield
     finally:
-        for task in (poller, sweeper, renewer, update_checker, update_runs, host_history):
-            task.cancel()
-        for task in (poller, sweeper, renewer, update_checker, update_runs, host_history):
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await self_move.stop_loops()
         await runner.shutdown()
         await snapshots.shutdown()
         await provisioning.runner.shutdown()
@@ -151,6 +152,14 @@ def create_app() -> FastAPI:
     async def reject_nul(request: Request, call_next):  # type: ignore[no-untyped-def]
         if has_nul(request.scope):
             return JSONResponse({"detail": NUL_IN_URL}, status_code=400)
+        return await call_next(request)
+
+    # While Slipway moves to another host (and for good, in the copy it left), it changes nothing.
+    @app.middleware("http")
+    async def frozen_writes(request: Request, call_next):  # type: ignore[no-untyped-def]
+        refused = self_move.frozen_refusal(request.method, request.url.path)
+        if refused is not None:
+            return JSONResponse({"detail": refused}, status_code=503)
         return await call_next(request)
 
     @app.middleware("http")
