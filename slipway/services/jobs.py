@@ -568,9 +568,11 @@ async def queue_job(db: AsyncSession, *, instance: Instance | None = None, envir
                     values.update(commit_message=source.commit_message, commit_author=source.commit_author)
         if kind == DeploymentKind.MIGRATE:
             # It deploys the commit the old host runs: named like the deploy that put it live.
-            values["commit_sha"] = instance.current_commit_sha
+            # A claimed instance Slipway never deployed: the commit its trial run used, if it had one.
+            sha = (values["options"].get("migration") or {}).get("commit") or instance.current_commit_sha
+            values["commit_sha"] = sha
             source = await db.scalar(select(Deployment).where(
-                Deployment.instance_id == instance.id, Deployment.commit_sha == instance.current_commit_sha,
+                Deployment.instance_id == instance.id, Deployment.commit_sha == sha,
                 Deployment.status == DeploymentStatus.SUCCEEDED).order_by(Deployment.created_at.desc()).limit(1))
             if source is not None:
                 values.update(commit_message=source.commit_message, commit_author=source.commit_author)
@@ -590,7 +592,8 @@ async def queue_job(db: AsyncSession, *, instance: Instance | None = None, envir
             rollback_of=data._uuid(opts.get("rollback_of")), seed=bool(opts.get("seed")) and kind == DeploymentKind.RESET,
             **member,
         ) if kind not in (DeploymentKind.DEPLOY, DeploymentKind.MIGRATE) else (
-            deployer.migrate_steps(instance) if kind == DeploymentKind.MIGRATE
+            deployer.migrate_steps(instance, trial=bool((opts.get("migration") or {}).get("trial")))
+            if kind == DeploymentKind.MIGRATE
             else deployer.steps_for(instance, **member) if member else deployer.new_steps(instance))
         dep = Deployment(instance_id=instance.id, environment_id=env.id if env is not None else None,
                          triggered_by_id=user.id if user else None, log="",

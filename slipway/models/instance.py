@@ -154,6 +154,10 @@ class Instance(UUIDPrimaryKey, Timestamps, Base):
     # Set after the instance was migrated to another host, until its stopped copy on the old host is
     # removed (or forgotten): {host_id, host_name, dir, volumes, binds, deployment_id, at}.
     migrated_from: Mapped[dict[str, Any] | None] = mapped_column()
+    # What a trial run of a migration put on another host, from the moment it starts writing there until it is
+    # removed: {host_id, host_name, dir, volumes, binds: [{path, empty_dir}], deployment_id, at, state:
+    # "running" | "kept" | "left", commit?, published_ports?, warning?}. The instance itself never moves.
+    migration_trial: Mapped[dict[str, Any] | None] = mapped_column()
 
     status: Mapped[str] = mapped_column(String(16), default=InstanceStatus.CREATED)
     current_commit_sha: Mapped[str | None] = mapped_column(String(40))
@@ -332,6 +336,11 @@ class Deployment(UUIDPrimaryKey, Timestamps, Base):
         after a host is deleted."""
         found = (self.options or {}).get("migration") if self.is_migration else None
         return found if isinstance(found, dict) else None
+
+    @property
+    def is_trial(self) -> bool:
+        """A trial run of a migration: copies and deploys on the new host, never stops or moves the instance."""
+        return bool((self.migration or {}).get("trial"))
 
     @property
     def short_sha(self) -> str:

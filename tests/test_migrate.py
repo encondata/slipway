@@ -27,11 +27,22 @@ MOUNTS = (
 VOLUMES = 'slipway-web-prod_data\tlocal\tnull\t{"com.docker.compose.project":"slipway-web-prod"}\n'
 
 
-class Remote(FakeRemote):
-    """A FakeRemote that can also stream to another one (``pipe_fails``: a read command substring that fails)."""
+# What the new host's containers show the verify step: up, mounting what was copied.
+NEW_STATES = "/slipway-web-prod\trunning\t0\t0\n"
+NEW_MOUNTS = "volume\tslipway-web-prod_data\t/var/lib/docker/volumes/slipway-web-prod_data/_data\nbind\t\t/srv/web/uploads\n"
 
-    def __init__(self, *, pipe_fails: str | None = None, **kw):
-        super().__init__(**kw)
+
+@pytest.fixture(autouse=True)
+def _no_settle(monkeypatch):
+    monkeypatch.setattr(migrate, "SETTLE_SECONDS", 0)
+
+
+class Remote(FakeRemote):
+    """A FakeRemote that can also stream to another one (``pipe_fails``: a read command substring that fails).
+    As a new host, its containers pass the verify step unless ``responses`` says otherwise."""
+
+    def __init__(self, *, pipe_fails: str | None = None, responses: dict | None = None, **kw):
+        super().__init__(responses={".State.Status": NEW_STATES, "range .Mounts": NEW_MOUNTS, **(responses or {})}, **kw)
         self.pipe_fails = pipe_fails
 
     async def pipe_to(self, target, read_command, write_command, *, on_progress=None, idle_timeout=None):
@@ -439,9 +450,9 @@ async def test_a_migration_runs_as_numbered_steps():
     assert dep.status == "succeeded", dep.log
     status = {s["key"]: s["status"] for s in dep.steps}
     assert list(status) == ["migrate_check", "migrate_stop", "migrate_copy", "resolve", "source", "upload",
-                            "settings", "ports", "build", "start", "finish", "migrate_switch", "proxy"]
+                            "settings", "ports", "build", "start", "finish", "migrate_verify", "migrate_switch", "proxy"]
     assert all(v == "succeeded" for k, v in status.items() if k != "proxy") and status["proxy"] == "skipped"
-    assert "Step 1/13: Check both hosts" in dep.log and "(the commit the old host runs)" in dep.log
+    assert "Step 1/14: Check both hosts" in dep.log and "(the commit the old host runs)" in dep.log
 
 
 async def test_a_migration_of_a_stopped_instance_skips_the_stop():

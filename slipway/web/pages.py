@@ -754,13 +754,17 @@ async def instance_detail(request: Request, db: DB, ctx: PageAuth, instance_id: 
             image_page = registry.parse(instance.image).page_url
         except ValueError:
             image_page = None
-    # Migrate (services/migrate.py): offered once deployed; an instance it can't move shows the button disabled
-    # with the reason. The hosts it can move to are the other SSH hosts.
+    # Migrate (services/migrate.py): offered once deployed, or claimed (its first build may happen on the new
+    # host); an instance it can't move shows the button disabled with the reason, as does one with a trial copy
+    # still on another host. The hosts it can move to are the other SSH hosts.
     may_migrate = ctx.can(Perm.INSTANCES_WRITE) and ctx.can(Perm.DEPLOYMENTS_CREATE)
     migrate_refused = migrate.refusal(instance) if may_migrate else None
+    if may_migrate and migrate_refused is None and instance.migration_trial:
+        migrate_refused = (f"A trial copy is on {instance.migration_trial.get('host_name')}: remove it before "
+                           "another trial run or the migration")
     can_migrate = (may_migrate and migrate_refused is None
                    and instance.status in (InstanceStatus.RUNNING, InstanceStatus.STOPPED, InstanceStatus.FAILED)
-                   and bool(instance.current_commit_sha) and not instance.claim_pending and not instance.migrated_from)
+                   and bool(instance.current_commit_sha or instance.claim_pending) and not instance.migrated_from)
     migrate_hosts = (await db.scalars(
         select(Host).where(Host.id != instance.host_id, Host.provider == "ssh").order_by(Host.name)
     )).all() if can_migrate else []
@@ -1057,8 +1061,10 @@ async def edit_instance(request: Request, db: DB, ctx: PageAuth, instance_id: uu
         select(Deployment.id).where(Deployment.instance_id == instance.id, Deployment.started_at.is_not(None)).limit(1)
     )
     locked = instance.status != InstanceStatus.CREATED or started is not None
-    # A claimed instance's repository paths stay editable until Slipway first deploys it.
-    paths_locked = locked and not (instance.claim_pending and started is None)
+    # A claimed instance's repository paths stay editable until Slipway first deploys it (a trial run doesn't count).
+    from slipway.api.v1.instances import claim_paths_editable  # the API's rule; imported here to avoid a cycle
+
+    paths_locked = locked and not await claim_paths_editable(db, instance)
     # An unreadable env renders as one blank row; PATCH keeps the stored values unless new ones are entered.
     return await render(
         request, db, "instance_form.html", ctx, instance=instance, env=instance.env or {},

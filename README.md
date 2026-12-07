@@ -257,13 +257,14 @@ when they are still on the host (a release that failed after its build is kept f
 ports and start run again.
 ### Migrating an instance to another host
 
-*Migrate* on the instance page (needs `instances:write` and `deployments:create`) moves a deployed Dockerfile
+*Migrate* on the instance page (needs `instances:write` and `deployments:create`) moves a deployed (or claimed) Dockerfile
 or compose instance to another host added over SSH. Slots of an environment and slipway.yml apps can't be
 migrated yet: the button is shown disabled with the reason. *Check* first lists what would be copied, with sizes, and anything in the way; nothing
 changes until you start it. The migration shows up in the deployment history as a job of its own, in numbered steps:
 
 1. Slipway checks both hosts again. The instance's folder must be free on the new host, and so must each
-   volume and mounted path it copies. With hostnames, Switchyard must be able to apply right away, so the
+   volume and mounted path it copies, and no containers of the same compose project may run there (Compose
+   would take them over). With hostnames, Switchyard must be able to apply right away, so the
    hostnames never point at stopped containers.
 2. It stops the instance on the old host so the data does not change while it is copied.
 3. It copies the `shared` files of the instance's folder, every named volume the containers use and every
@@ -272,15 +273,36 @@ changes until you start it. The migration shows up in the deployment history as 
    Volumes and mounted paths are read and written by a throwaway `alpine` container, which keeps file owners
    and modes. Untick an item to leave it behind and use what the new host already has there.
 4. It deploys, on the new host, the commit the old host runs (not the branch's newest commit).
-5. It points the instance at the new host and syncs Switchyard, which sends the hostnames to the new
+5. It checks the new containers: after 15 seconds each must still be running (or have ended cleanly) without
+   restarting, and between them they must mount every volume and path that was copied. A compose file that
+   mounts `./data` instead of the copied absolute path would start the app without its data: this check
+   stops the migration instead.
+6. It points the instance at the new host and syncs Switchyard, which sends the hostnames to the new
    host's ports.
 
-If anything fails before step 5, what was copied is removed from the new host and the instance starts
+If anything fails before step 6, what was copied is removed from the new host and the instance starts
 again on the old one. After it succeeds, the old copy stays on the old host, stopped, and the instance page
 offers to remove it (containers, images, its folder and the copied volumes; mounted paths outside the folder
 are never deleted) or to keep it and stop tracking it. Not copied: anonymous volumes, volumes with another
 driver or mount options (network storage), and mounts of system paths such as the Docker socket. Ports
 Slipway moved because they were taken on the old host start from the compose file again on the new one.
+
+**Trial run.** The dialog's default is a trial run: steps 1, 3, 4 and 5 without stopping anything. The data is
+read while the instance keeps running on the old host (a database writing during the copy may have to recover
+on the trial copy), nothing on the old host is written, and the instance's own records (host, ports, claim,
+status) and Switchyard never change. At the end the trial copy is removed from the new host, or, with *Keep the
+trial copy running*, left running there to look at on the new host's ports until you remove it from the
+instance page. What a trial puts on the new host is recorded on the instance before it is written, so it is
+never forgotten; the folder is only removed while it is marked as the instance's. A migration (or another
+trial) is refused while a trial copy is there. The trial copy runs the app: if it talks to outside services
+(an external database, email, webhooks, scheduled jobs), so does the trial copy while it runs.
+
+**Claimed instances** can migrate before Slipway has deployed them: the containers on the old host are only
+stopped (and started again if anything fails), and the new host gets Slipway's first build of the instance,
+from the repository, with its settings and variables. That build uses the commit the last successful trial run
+to that host used, else the branch's newest. The migration settles the claim; the claimed containers stay on
+the old host, stopped, with the rest of the old copy (removing it removes a claimed standalone container by its
+id, never with its volumes, and never touches the directory a compose project was started from).
 
 ### Claiming containers Slipway did not deploy
 

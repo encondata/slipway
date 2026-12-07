@@ -106,6 +106,6 @@
 {# A migration in a list of jobs: which hosts it went between (the names only with show_hosts). #}
 {% macro migration_chip(d, show_hosts=True) -%}
 {%- if d.is_migration -%}
-<span class="chip" title="Migration">{{ icon("hosts", "i-sm") }} {% if show_hosts %}{{ (d.migration or {}).source_host }} {{ icon("arrow-right", "i-sm") }} {{ (d.migration or {}).target_host }}{% else %}Migration{% endif %}</span>
+<span class="chip" title="{{ 'Trial run of a migration' if d.is_trial else 'Migration' }}">{{ icon("hosts", "i-sm") }} {% if d.is_trial %}Trial {% endif %}{% if show_hosts %}{{ (d.migration or {}).source_host }} {{ icon("arrow-right", "i-sm") }} {{ (d.migration or {}).target_host }}{% elif not d.is_trial %}Migration{% else %}run{% endif %}</span>
 {%- endif -%}
 {%- endmacro %}
