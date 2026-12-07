@@ -177,3 +177,50 @@ docker compose logs -f slipway
 A run that was killed may leave its lock behind when `flock` isn't installed. The next run takes it over when
 its process is gone, but if no upgrade runs (`ps aux | grep upgrade-`) you can remove it with
 `rm -rf /tmp/slipway-upgrade.lock.d`. A restart clears it too.
+
+## Moving Slipway to another host
+
+**Updates > Move Slipway to another host** moves Slipway, with its database, `.env` and stored snapshots, to
+another host it manages. The apps it deploys stay where they are: Slipway reaches them over SSH from the new
+host.
+
+You need:
+
+- The Updates page set up (the move starts from the host and install folder it names), and an image that records
+  its commit (installed with `install.sh` or upgraded from this page).
+- The new host added under Hosts and checked, so its key is pinned. Its SSH user must be able to run `docker` and
+  write the install folder. A host Slipway set up itself has such a user.
+- Docker Compose v2 and git on the new host, which must be able to read the repository the install came from.
+- No deployment or upgrade running.
+
+Choose the host and, if you like, a folder. It must be new or empty and outside the host's deploy root; empty
+means `slipway-server` in the SSH user's home folder. **Check** looks at both hosts and changes nothing. It
+shows the new address, the version and how much data will be copied. Then **Move Slipway**:
+
+1. **Prepare**: Slipway clones the version it runs into the folder, copies `.env` (and
+   `docker-compose.override.yml`), builds the image and starts an empty database. Slipway keeps working,
+   but deployments and upgrades can't start.
+2. **Pause**: Slipway refuses every change from the web UI and the API, and its background work (host checks,
+   update checks, certificate renewals) stops.
+3. **Copy**: `pg_dump` on the old host feeds `pg_restore` on the new one, and the stored snapshots folder is
+   copied with its owners. The bytes pass through Slipway, so neither host needs access to the other. Slipway
+   is offline for changes until this finishes; a big snapshots folder makes it longer.
+4. **Start**: the new copy's Updates page is pointed at the new host and folder, and the new copy is started.
+   Slipway waits until its health check passes three times in a row.
+5. **Stop**: the old copy stops its containers 20 seconds later.
+
+If anything fails before the new copy is healthy, what the move made on the new host is removed and the old copy
+carries on as before.
+
+Afterwards, point your reverse proxy or DNS at the new address. `SLIPWAY_BASE_URL` is copied unchanged, so
+GitHub sign-in keeps working once that address reaches the new host. `SLIPWAY_DATA_DIR` isn't copied: the new
+copy keeps its data in `data/` in its install folder. Check these yourself:
+
+- **DigitalOcean environments**: the account's SSH sources must include the new host's public address.
+- **`SLIPWAY_FORWARDED_ALLOW_IPS`**: it may need the new reverse proxy's address.
+- **`SLIPWAY_TERRAFORM_DIR`**: if you set it outside the snapshots folder, copy that folder yourself.
+
+The old copy's containers and files stay on the old host. If they are started again (by Unraid's Compose Manager
+at boot, say), that copy still knows it moved: it changes nothing and says where Slipway went. **Use this copy
+again** on its Move page undoes that, for moving back by hand. Stop the other copy first: two copies would manage
+the same hosts.

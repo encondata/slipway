@@ -46,7 +46,8 @@ image and starts Slipway with PostgreSQL. The database lives in `data/postgres` 
 stored snapshots in `data/files` (set `SLIPWAY_DATA_DIR` in `.env` to move both). Run the same command again to
 update: it keeps `.env` and the data, and only prints the admin password while it still works. Or upgrade from
 Slipway itself: an admin can see the running version and start an upgrade under Updates, with a backup and
-automatic roll back (see [docs/updates.md](docs/updates.md)). `SLIPWAY_DIR`, `SLIPWAY_BASE_URL`,
+automatic roll back, and move Slipway with all its data to another host it manages (see
+[docs/updates.md](docs/updates.md)). `SLIPWAY_DIR`, `SLIPWAY_BASE_URL`,
 `SLIPWAY_PORT` and `SLIPWAY_ADMIN_EMAIL` answer the questions up front; `SLIPWAY_REPO` and
 `SLIPWAY_BRANCH` pick another source. Slipway serves plain HTTP on port 8000 for a TLS reverse proxy.
 GitHub sign-in needs an OAuth app: the installer's `.env` says where to put its ID and secret.
