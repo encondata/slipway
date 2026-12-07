@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import io
 import logging
@@ -109,6 +110,9 @@ from slipway.services.snapfile import SnapshotError
 log = logging.getLogger(__name__)
 
 q = shlex.quote
+# Set while a migration's trial run deploys on the new host (services/migrate.py): the deploy keeps what it
+# planned in memory only, so the instance's stored records (its ports) stay those of the host it runs on.
+records_frozen: contextvars.ContextVar[bool] = contextvars.ContextVar("records_frozen", default=False)
 KEEP_RELEASES = 3
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9._/@+-]+$")
@@ -1463,7 +1467,9 @@ STEP_NAMES = {
     "migrate_check": "Check both hosts",
     "migrate_stop": "Stop on the old host",
     "migrate_copy": "Copy the data",
+    "migrate_verify": "Check the new containers",
     "migrate_switch": "Switch to the new host",
+    "migrate_trial_end": "Remove or keep the trial copy",
     # Phase 3 (§8.3): the steps of environment members' jobs.
     "smoke": "Check the slot",
     "traffic": "Update Switchyard",
@@ -1824,10 +1830,15 @@ def new_steps(instance: Instance) -> list[dict[str, Any]]:
     return steps_for(instance)
 
 
-def migrate_steps(instance: Instance) -> list[dict[str, Any]]:
-    """A migration's steps: check, stop and copy, a deploy on the new host, then the switch and Switchyard."""
-    keys = ["migrate_check", "migrate_stop", "migrate_copy",
-            *(k for k in step_keys(instance) if k != "proxy"), "migrate_switch", "proxy"]
+def migrate_steps(instance: Instance, *, trial: bool = False) -> list[dict[str, Any]]:
+    """A migration's steps: check, stop and copy, a deploy on the new host, the check of its containers, then
+    the switch and Switchyard. A trial run stops nothing and switches nothing: it ends by removing (or keeping)
+    what it put on the new host."""
+    deploy = [k for k in step_keys(instance) if k != "proxy"]
+    if trial:
+        keys = ["migrate_check", "migrate_copy", *deploy, "migrate_verify", "migrate_trial_end"]
+    else:
+        keys = ["migrate_check", "migrate_stop", "migrate_copy", *deploy, "migrate_verify", "migrate_switch", "proxy"]
     return [{"key": k, "name": STEP_NAMES[k], "status": "pending"} for k in keys]
 
 
@@ -2219,7 +2230,7 @@ async def _start(deployment_id: uuid.UUID) -> _Job | None:
             dep.options = dict(options)
             _hide_instance_values(job.hide, owner, env, secrets)
         elif kind == DeploymentKind.MIGRATE:
-            dep.steps = migrate_steps(instance)
+            dep.steps = migrate_steps(instance, trial=dep.is_trial)
         else:
             dep.steps = new_steps(instance)
         job.steps = dep.steps
@@ -2390,8 +2401,9 @@ async def _plan_ports(
             fields["ports"] = [
                 {**p, "host": b.host} for p, b in zip(instance.ports, plan.bindings, strict=True)
             ]
-        async with session_scope() as db:
-            await db.execute(update(Instance).where(Instance.id == instance.id).values(**fields))
+        if not records_frozen.get():  # a migration's trial run: the instance keeps its own host's ports
+            async with session_scope() as db:
+                await db.execute(update(Instance).where(Instance.id == instance.id).values(**fields))
     for key, value in fields.items():
         setattr(instance, key, value)
     return plan
@@ -2755,7 +2767,8 @@ async def _install_locked(
             await _discard_release(remote, instance, release, run.upload, sink)
         raise
     async with steps.step("finish"):
-        if instance.claim_pending:
+        # A migration deploys on another host than the claimed containers': it settles the claim when it switches.
+        if instance.claim_pending and job.kind != DeploymentKind.MIGRATE:
             await _replace_claimed(remote, instance, sink)
         await remote.run(f"ln -sfn {q(release)} {q(paths.current)}")
         await sink.line(f"Switched {paths.current} to {release}")
@@ -6809,7 +6822,8 @@ async def _pipeline(
                 what = f"{repo.full_name}@{ref[:12] if job.retry is not None or pinned else ref}"
                 await sink.line(f"Resolving {what} using {source}"
                                 + (f" (the commit of deployment {job.retry.id.hex[:8]})" if job.retry else "")
-                                + ((" (the commit the old host runs)" if job.kind == DeploymentKind.MIGRATE
+                                + ((str(job.options.get("pin_why") or " (the commit the old host runs)")
+                                    if job.kind == DeploymentKind.MIGRATE
                                     else " (the commit the refused deploy was of)") if pinned else ""))
                 await _check_repository(gh, repo, sink)
                 commit = await gh.get_commit(repo.github_id, ref)
@@ -7800,6 +7814,10 @@ def _migration_cut_text(dep: Deployment) -> str:
     copies on the new host stay for the user to remove."""
     m = dep.migration or {}
     name = dep.instance.name if dep.instance is not None else "The instance"
+    if m.get("trial"):
+        return (f" during a trial run. {name} was not touched on {m.get('source_host') or 'its host'}. What the "
+                f"trial put on {m.get('target_host') or 'the new host'} is listed on the instance page: remove it "
+                "there.")
     return (f" during a migration. {name} still belongs to {m.get('source_host') or 'its host'}, but it may be "
             f"stopped there: start it if it is. Anything copied to {m.get('target_host') or 'the new host'} was "
             "left there; remove it before migrating again.")
@@ -7930,7 +7948,9 @@ def _recover_instance(dep: Deployment, *, owner: Instance | None = None, settles
             dep.error = f"{dep.error}. {_left_down_text(down, f'the {data.kind_noun(kind)}')}; nothing else was changed"
         return
     if instance.status == InstanceStatus.DEPLOYING:
-        instance.status = InstanceStatus.FAILED
+        # A trial run never stopped or changed the instance: it is back to what it was when the trial began.
+        trial = dep.is_trial and (dep.migration or {}).get("prev_status")
+        instance.status = str(trial) if trial else InstanceStatus.FAILED
 
 
 def _left_down_text(slots: list[str], what: str) -> str:

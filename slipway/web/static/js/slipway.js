@@ -1275,9 +1275,15 @@
     return (unit === "KiB" || v >= 100 ? Math.round(v) : v.toFixed(1)) + " " + unit;
   }
 
+  const migrateTrial = (form) => { const r = $('[name="trial"]:checked', form); return !r || r.value === "true"; };
+
   function migrateState(form) {
     const plan = form._plan;
     const submit = $("[data-migrate-submit]", form);
+    const trial = migrateTrial(form);
+    const verb = $("[data-migrate-verb]", form);
+    if (verb) verb.textContent = trial ? "Start trial run" : "Migrate";
+    form.dataset.success = trial ? "Trial run started" : "Migration started";
     if (!plan) { submit.disabled = true; return; }
     const skip = $$("[data-migrate-item]", form).filter((c) => !c.checked).map((c) => c.value);
     $('[name="skip"]', form).value = JSON.stringify(skip);
@@ -1288,6 +1294,7 @@
     if (summary) {
       summary.textContent = plan.problems.length || conflicts.length
         ? "Fix or untick what is marked before migrating."
+        : trial ? `Slipway copies about ${sizeText(total)} to ${plan.target} while it keeps running on ${plan.source}, then builds, starts and checks it there.`
         : `${plan.running ? "It is stopped while " : "Slipway copies "}about ${sizeText(total)} ${plan.running ? "is copied, then built and started on " + plan.target + "." : "to " + plan.target + ", then builds and starts it there."}`;
     }
     submit.disabled = Boolean(plan.problems.length || conflicts.length);
@@ -1322,7 +1329,7 @@
     const host = $('[name="host_id"]', form).value;
     if (!host) return formError(form, "Choose the host to migrate to");
     formError(form, "");
-    const body = { host_id: host, skip: [] };
+    const body = { host_id: host, skip: [], trial: migrateTrial(form) };
     const dir = $('[name="deploy_dir"]', form).value.trim();
     if (dir) body.deploy_dir = dir;
     setLoading(btn, true);

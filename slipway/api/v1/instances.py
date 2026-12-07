@@ -280,8 +280,14 @@ async def _ever_deployed(db: DB, instance: Instance) -> bool:
 
 
 async def claim_paths_editable(db: AsyncSession, instance: Instance) -> bool:
-    """A claimed instance that no deployment has started on yet: its repository paths may change."""
-    return instance.claim_pending and not await deployment_started(db, instance)
+    """A claimed instance that no deployment has started on yet: its repository paths may change. A migration
+    (or its trial run) doesn't count: it deploys on another host, and one that succeeded settled the claim."""
+    if not instance.claim_pending:
+        return False
+    started = await db.scalar(select(Deployment.id).where(
+        Deployment.instance_id == instance.id, Deployment.started_at.is_not(None),
+        Deployment.kind != DeploymentKind.MIGRATE).limit(1))
+    return started is None
 
 
 BUSY = "A job is already running for this instance; wait for it to finish"
@@ -681,6 +687,13 @@ async def delete_instance(instance_id: uuid.UUID, ctx: Writer, request: Request,
                     old_copy = (f"The stopped copy on {instance.migrated_from.get('host_name')} was not removed "
                                 f"({exc}); remove it there")
                 warning = " ".join(filter(None, [warning, old_copy])) or None
+            if purge and instance.migration_trial:
+                try:
+                    trial_copy = await migrate.remove_trial_copy(instance.id)
+                except (ssh.SSHError, deployer.DeployError) as exc:
+                    trial_copy = (f"The trial copy on {instance.migration_trial.get('host_name')} was not removed "
+                                  f"({exc}); remove it there")
+                warning = " ".join(filter(None, [warning, trial_copy])) or None
             if instance.proxy_entries:
                 warning = " ".join(filter(None, [warning, await _remove_proxy_entries(instance)])) or None
             summary = f"Deleted instance {instance.name}" + (f". {warning}" if warning else "")
@@ -785,10 +798,17 @@ async def _migration_target(db: AsyncSession, instance: Instance, body: MigrateI
         raise HTTPException(status.HTTP_409_CONFLICT, "This instance is being deleted")
     if instance.status == InstanceStatus.DEPLOYING or await _active_deployment(db, instance.id) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, IN_PROGRESS)
-    if instance.status == InstanceStatus.CREATED or not instance.current_commit_sha:
+    # A claimed instance runs on its host already: its first Slipway build may happen on the new host.
+    if instance.status == InstanceStatus.CREATED or not (instance.current_commit_sha or instance.claim_pending):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Deploy {instance.name} before migrating it")
-    if instance.claim_pending:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Deploy the claimed instance with Slipway once before migrating it")
+    if instance.migration_trial:
+        trial = instance.migration_trial
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"A trial copy of {instance.name} is on {trial.get('host_name')}"
+            + (" (still being made)" if trial.get("state") == "running" else "")
+            + ": remove it from the instance page first",
+        )
     if instance.migrated_from:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -819,14 +839,20 @@ async def migrate_check(instance_id: uuid.UUID, body: MigrateIn, ctx: Migrator, 
     """What migrating to ``host_id`` would copy, and what stands in the way. Changes nothing."""
     instance = await _get(db, instance_id)
     target = await _migration_target(db, instance, body)
+    commit = None if body.trial else await migrate.trial_commit(db, instance, target.id)
     await db.commit()  # release the DB connection during SSH
     try:
-        plan = await migrate.check(instance.id, target.id, body.deploy_dir)
+        plan = await migrate.check(instance.id, target.id, body.deploy_dir, commit=commit, trial=body.trial)
     except ssh.SSHError as exc:
         raise _ssh_error(exc) from exc
     except deployer.DeployError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    return plan.out(set(body.skip))
+    out = plan.out(set(body.skip))
+    if instance.claim_pending and not body.trial and commit is None:
+        out["notes"].insert(0, f"No trial run to {target.name} has succeeded yet. A trial run copies the data and "
+                               f"starts {instance.name} there while it keeps running on {instance.host.name}: run "
+                               "one first to see Slipway's first build of it work")
+    return out
 
 
 @router.post("/{instance_id}/migrate", status_code=202)
@@ -834,15 +860,66 @@ async def migrate_instance(instance_id: uuid.UUID, body: MigrateIn, ctx: Migrato
     """Queue the migration. It checks everything again before it stops the instance (see services/migrate.py)."""
     instance = await _get(db, instance_id)
     target = await _migration_target(db, instance, body)
-    migration = {
+    migration: dict[str, Any] = {
         "source_host_id": str(instance.host_id), "source_host": instance.host.name,
         "target_host_id": str(target.id), "target_host": target.name,
         "target_dir": body.deploy_dir, "skip": sorted(set(body.skip)),
     }
+    if body.trial:
+        migration.update(trial=True, keep=body.keep, prev_status=str(instance.status))
+    else:
+        commit = await migrate.trial_commit(db, instance, target.id)
+        if commit:
+            migration["commit"] = commit  # a claimed instance: exactly what its trial run built and checked
     dep = await queue_deployment(db, instance, ctx.user, kind=DeploymentKind.MIGRATE, options={"migration": migration})
-    audit.record(db, "instance.migrate", actor=ctx.user, target=instance, request=request,
-                 summary=f"Migrate {instance.name} from {instance.host.name} to {target.name}", details=migration)
+    if body.trial:
+        summary = (f"Trial run of migrating {instance.name} from {instance.host.name} to {target.name}"
+                   + (", keeping the trial copy" if body.keep else ""))
+        audit.record(db, "instance.migrate_trial", actor=ctx.user, target=instance, request=request,
+                     summary=summary, details=migration)
+    else:
+        audit.record(db, "instance.migrate", actor=ctx.user, target=instance, request=request,
+                     summary=f"Migrate {instance.name} from {instance.host.name} to {target.name}", details=migration)
     return await _submit(db, dep, instance)
+
+
+@router.post("/{instance_id}/trial-copy/remove")
+async def remove_trial_copy(instance_id: uuid.UUID, ctx: Writer, request: Request, db: DB,
+                            purge: bool = True) -> dict[str, Any]:
+    """Remove what a migration's trial run left on another host (``purge=false``: leave it, stop tracking it).
+    Nothing on the instance's own host is touched."""
+    instance = await _get(db, instance_id)
+    trial = dict(instance.migration_trial or {})
+    if not trial:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{instance.name} has no trial copy on another host")
+    warning: str | None = None
+    try:
+        async with deployer.runner.exclusive(_runner_keys(instance)):
+            if await _active_deployment(db, instance.id) is not None:
+                raise HTTPException(status.HTTP_409_CONFLICT, IN_PROGRESS)
+            await db.commit()  # release the DB connection during SSH
+            if purge:
+                try:
+                    warning = await migrate.remove_trial_copy(instance.id)
+                except migrate.TrialCopyLeft as exc:
+                    # Something stayed: keep the record, naming it, so the removal can be retried.
+                    await db.execute(update(Instance).where(Instance.id == instance.id).values(
+                        migration_trial={**trial, "state": "left", "warning": str(exc)}))
+                    await db.commit()
+                    raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"{exc}. Retry, or stop tracking it.") from exc
+                except (ssh.SSHError, deployer.DeployError) as exc:
+                    raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"{exc}. Retry, or stop tracking it.") from exc
+            await db.execute(update(Instance).where(Instance.id == instance.id).values(migration_trial=None))
+            what = "Removed" if purge else "Stopped tracking"
+            audit.record(db, "instance.trial_copy_remove" if purge else "instance.trial_copy_keep", actor=ctx.user,
+                         target=instance, request=request,
+                         summary=f"{what} the trial copy of {instance.name} on {trial.get('host_name')}"
+                                 + (f". {warning}" if warning else ""),
+                         details={**trial, **({"warning": warning} if warning else {})})
+            await db.commit()
+    except deployer.RunnerBusy as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    return {"ok": True, **({"warning": warning} if warning else {})}
 
 
 @router.post("/{instance_id}/old-copy/remove")

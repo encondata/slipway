@@ -620,6 +620,8 @@ class InstanceOut(Out):
     claim: dict[str, Any] | None = None
     # The stopped copy a migration left on the old host, until it is removed (see POST .../old-copy/remove).
     migrated_from: dict[str, Any] | None = None
+    # What a migration's trial run left on another host, until it is removed (see POST .../trial-copy/remove).
+    migration_trial: dict[str, Any] | None = None
     status: str
     current_commit_sha: str | None
     last_deployed_at: datetime | None
@@ -676,6 +678,7 @@ class InstanceOut(Out):
             proxy_entries=i.proxy_entries or [],
             claim=i.claim,
             migrated_from=i.migrated_from,
+            migration_trial=i.migration_trial,
             status=i.status,
             current_commit_sha=i.current_commit_sha,
             last_deployed_at=i.last_deployed_at,
@@ -824,6 +827,10 @@ class MigrateIn(BaseModel):
     deploy_dir: Annotated[str, Field(max_length=255), NoNul] | None = None
     # Ids (from the check) of found volumes and paths not to copy: the new host's own are used.
     skip: list[Annotated[str, Field(max_length=600), NoNul]] = Field(default_factory=list, max_length=500)
+    # A trial run: copy and deploy on the new host while the instance keeps running where it is, check the new
+    # containers, then remove the trial copy, or keep it running there (``keep``) to look at until it is removed.
+    trial: bool = False
+    keep: bool = False
 
     @field_validator("deploy_dir")
     @classmethod

@@ -30,7 +30,7 @@
     {% endif %}
     {% if migrate_hosts %}<button class="btn" type="button" data-open="migrate-dialog" {{ 'disabled' if instance.status == 'deploying' or active_job }}>{{ icon("hosts") }} Migrate</button>
     {% elif can_migrate %}<button class="btn" type="button" disabled title="Add another host first">{{ icon("hosts") }} Migrate</button>
-    {% elif migrate_refused and instance.current_commit_sha %}<button class="btn" type="button" disabled title="{{ migrate_refused }}">{{ icon("hosts") }} Migrate</button>{% endif %}
+    {% elif migrate_refused and (instance.current_commit_sha or instance.claim_pending) %}<button class="btn" type="button" disabled title="{{ migrate_refused }}">{{ icon("hosts") }} Migrate</button>{% endif %}
     {% if member %}
     {% if auth.can(Perm.ENVIRONMENTS_READ) %}<a class="btn btn-primary" href="/environments/{{ member.env.id }}">{{ icon("environments") }} Open {{ member.env.name }}</a>{% endif %}
     {% else %}
@@ -88,6 +88,27 @@
       data-success="Removed the old copy" data-then="reload">{{ icon("trash", "i-sm") }} Remove from {{ old.host_name }}</button>
     <button class="btn btn-sm" data-api="POST /api/v1/instances/{{ instance.id }}/old-copy/remove?purge=false" {{ 'disabled' if instance.status == 'deploying' }}
       data-confirm="Leave the copy on {{ old.host_name }} as it is and stop tracking it? Slipway won't remove it later." data-success="Kept the old copy" data-then="reload">Keep it there</button>
+  </div>
+  {% endif %}
+</div></div>
+{% endif %}
+
+{% if instance.migration_trial %}{% set t = instance.migration_trial %}
+<div class="callout {{ 'warning' if t.state == 'left' else 'primary' }}">{{ icon("info") }}<div>
+  {% if t.state == "kept" %}<strong>A trial copy runs on {{ t.host_name }}.</strong>
+  A trial run copied {{ instance.name }}'s data to {{ t.host_name }} and started it there{% if t.commit %} (commit <span class="mono">{{ t.commit[:12] }}</span>){% endif %}. {{ instance.name }} still runs on {{ instance.host.name }}, untouched, and its hostnames still point there.{% if t.ports %} Reach the trial copy at {% for p in t.ports %}<span class="mono">{{ t.host_name }}:{{ p.host }}</span>{{ ", " if not loop.last }}{% endfor %}.{% endif %} Check it, then remove it: the migration copies the data again once {{ instance.name }} is stopped.
+  {% elif t.state == "left" %}<strong>Part of a trial copy is still on {{ t.host_name }}.</strong>
+  {{ t.warning or "Slipway could not remove all of it." }} Retry the removal, or remove it there by hand and stop tracking it.
+  {% else %}<strong>A trial run is putting a copy on {{ t.host_name }}.</strong> If Slipway restarted during it, remove what it left.
+  {% endif %}
+  <div class="subtle" style="margin-top: 6px">On {{ t.host_name }}: <code>{{ t.dir }}</code>{% if t.volumes %}, volume{{ "s" if t.volumes|length > 1 }} {% for v in t.volumes %}<code>{{ v }}</code>{{ ", " if not loop.last }}{% endfor %}{% endif %}{% if t.binds %}, {% for b in t.binds %}<code>{{ b.path }}</code>{{ ", " if not loop.last }}{% endfor %}{% endif %}. Nothing on {{ instance.host.name }} is removed.</div>
+  {% if auth.can(Perm.INSTANCES_WRITE) %}
+  <div class="row wrap" style="margin-top: 10px; gap: 8px">
+    <button class="btn btn-sm btn-danger" data-api="POST /api/v1/instances/{{ instance.id }}/trial-copy/remove" {{ 'disabled' if instance.status == 'deploying' or active_job }}
+      data-confirm="Remove the trial copy of {{ instance.name }} from {{ t.host_name }}? Its containers, {{ t.dir }}{% if t.volumes %}, the volume{{ 's' if t.volumes|length > 1 }} {{ t.volumes|join(', ') }}{% endif %}{% if t.binds %} and what the trial wrote to {{ t.binds|map(attribute='path')|join(', ') }}{% endif %} are deleted there. {{ instance.name }} on {{ instance.host.name }} is not touched."
+      data-success="Removed the trial copy" data-then="reload">{{ icon("trash", "i-sm") }} Remove trial copy</button>
+    <button class="btn btn-sm" data-api="POST /api/v1/instances/{{ instance.id }}/trial-copy/remove?purge=false" {{ 'disabled' if instance.status == 'deploying' or active_job }}
+      data-confirm="Stop tracking the trial copy on {{ t.host_name }}? Slipway won't remove it, and the migration's check refuses a host that still has it." data-success="Stopped tracking the trial copy" data-then="reload">Stop tracking</button>
   </div>
   {% endif %}
 </div></div>
@@ -314,7 +335,15 @@
     <div class="modal-head"><h2>Migrate {{ instance.name }}</h2><button class="icon-btn" type="button" data-close aria-label="Close">{{ icon("x") }}</button></div>
     <div class="modal-body stack" style="gap: 16px">
       <input type="hidden" name="skip" data-type="json" value="[]">
-      <p class="lede" style="margin: 0">Moves {{ instance.name }} off {{ instance.host.name }}. Slipway stops it, copies its volumes and mounted folders to the new host, and deploys the commit it runs now (<span class="mono">{{ (instance.current_commit_sha or "")[:12] }}</span>) there{% if instance.routes %}, then points its hostnames in Switchyard at the new host{% endif %}. The stopped copy stays on {{ instance.host.name }} until you remove it. If anything fails before the switch, {{ instance.name }} starts again on {{ instance.host.name }}.</p>
+      <fieldset class="stack" style="gap: 8px; border: 0; padding: 0; margin: 0">
+        <legend class="sr-only">What to do</legend>
+        <label class="check"><input type="radio" name="trial" value="true" checked data-migrate-input data-migrate-trial><span><strong>Trial run</strong> <span class="subtle">· nothing on {{ instance.host.name }} changes</span></span></label>
+        <label class="check"><input type="radio" name="trial" value="false" data-migrate-input><span><strong>Migrate</strong> <span class="subtle">· moves {{ instance.name }} to the new host</span></span></label>
+      </fieldset>
+      <p class="lede" style="margin: 0" data-show-when="trial=true">Copies {{ instance.name }}'s volumes and mounted folders to the new host while it keeps running on {{ instance.host.name }}, deploys it there{% if instance.claim_pending %} (Slipway's first build of it, from the newest commit of <span class="mono">{{ instance.branch }}</span>){% else %} (commit <span class="mono">{{ (instance.current_commit_sha or "")[:12] }}</span>){% endif %}, and checks that its containers stay up and use the copied data. {{ instance.name }}'s settings{% if instance.routes %}, its hostnames in Switchyard{% endif %} and everything on {{ instance.host.name }} stay as they are. Then the trial copy is removed, or kept running for you to look at.</p>
+      <div class="callout warning" data-show-when="trial=true">{{ icon("info") }}<div>The trial copy runs the app. If it talks to outside services (an external database, email, payments, webhooks, scheduled jobs), the trial copy does too, while it runs.</div></div>
+      <label class="check" data-show-when="trial=true"><input type="checkbox" name="keep"><span>Keep the trial copy running so I can look at it <span class="subtle">(remove it from this page afterwards)</span></span></label>
+      <p class="lede" style="margin: 0" data-show-when="trial=false">Moves {{ instance.name }} off {{ instance.host.name }}. Slipway stops it, copies its volumes and mounted folders to the new host, deploys {% if instance.claim_pending %}it there (Slipway's first build of it: the commit the last trial run used, else the newest of <span class="mono">{{ instance.branch }}</span>){% else %}the commit it runs now (<span class="mono">{{ (instance.current_commit_sha or "")[:12] }}</span>) there{% endif %}, checks that the containers stay up and use the copied data{% if instance.routes %}, then points its hostnames in Switchyard at the new host{% endif %}. The stopped copy stays on {{ instance.host.name }} until you remove it. If anything fails before the switch, {{ instance.name }} starts again on {{ instance.host.name }}.</p>
       <div class="form-grid">
         <div class="field">
           <label for="migrate-host">New host</label>
@@ -333,7 +362,7 @@
     <div class="modal-foot">
       <button class="btn" type="button" data-close>Cancel</button>
       <button class="btn" type="button" data-migrate-check>{{ icon("search") }} Check</button>
-      <button class="btn btn-primary" type="submit" data-migrate-submit disabled>{{ icon("hosts") }} Migrate</button>
+      <button class="btn btn-primary" type="submit" data-migrate-submit disabled>{{ icon("hosts") }} <span data-migrate-verb>Start trial run</span></button>
     </div>
   </form>
 </dialog>

@@ -16,12 +16,24 @@ steps (``deployer.migrate_steps``):
    bind mounts are read and written by a throwaway container, so files containers wrote as root
    keep their owners.
 4. Deploy, on the new host, the commit the old host runs (not the branch's newest one).
-5. Point the instance at the new host, then sync Switchyard, which sends its hostnames to the new
+5. Verify, on the new host: the containers stay up, and they mount every volume and path that was
+   copied (a relative bind mount in a compose file would otherwise start the app without its data).
+6. Point the instance at the new host, then sync Switchyard, which sends its hostnames to the new
    host's ports.
 
-If a step before 5 fails, what was copied to the new host is removed and the instance is started
-again on the old host. After 5, the old copy stays there, stopped, until ``remove_old_copy``
+If a step before 6 fails, what was copied to the new host is removed and the instance is started
+again on the old host. After 6, the old copy stays there, stopped, until ``remove_old_copy``
 removes it (``Instance.migrated_from`` records it): moving back is then still possible by hand.
+
+A claimed instance Slipway has not deployed yet (``claim_pending``) migrates too: its containers on the old
+host are only stopped (and started again on failure), and the deploy on the new host is Slipway's first build
+of it, from the repository, at the commit a successful trial run used (else the branch's newest).
+
+A trial run (``options["migration"]["trial"]``) runs steps 1, 3, 4 and 5 without stopping anything on the old
+host, reading its data while it runs: nothing on the old host is written, and the instance's own records
+(host, ports, claim, status) never change. What the trial puts on the new host is recorded in
+``Instance.migration_trial`` before anything is written there; it is removed at the end, or kept running for a
+look (``keep``) until ``remove_trial_copy`` removes it. Switchyard is never touched.
 """
 
 from __future__ import annotations
@@ -36,11 +48,11 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from slipway.db.base import utcnow
 from slipway.db.session import session_scope
-from slipway.models import BuildSource, DeploymentStatus, Host, Instance, InstanceStatus
+from slipway.models import BuildSource, Deployment, DeploymentKind, DeploymentStatus, Host, Instance, InstanceStatus
 from slipway.services import deployer, ssh, switchyard
 from slipway.services.deployer import (
     CLEANUP_IMAGE,
@@ -65,7 +77,9 @@ SYSTEM_PATHS = (
 )
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$")
 _ANONYMOUS = re.compile(r"^[0-9a-f]{64}$")
+_CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$")
 PROGRESS_EVERY = 10.0  # seconds between "copied so far" lines
+SETTLE_SECONDS = 15.0  # how long the new containers run before the verify step looks at them
 
 
 # ------------------------------------------------------------------------ who can move
@@ -136,6 +150,8 @@ class Plan:
     items: list[Item] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # block the migration
     notes: list[str] = field(default_factory=list)
+    claimed: bool = False  # Slipway has not deployed the instance yet: the new host gets its first build
+    commit: str | None = None  # the commit the new host deploys, when known before it starts
 
     def selected(self, skip: set[str]) -> list[Item]:
         return [i for i in self.items if i.copy and i.id not in skip]
@@ -152,6 +168,7 @@ class Plan:
             "source_dir": self.source_dir, "target_dir": self.target_dir, "running": self.running,
             "items": [i.out(skip) for i in self.items], "problems": self.problems, "notes": self.notes,
             "blocking": self.blocking(skip), "total_kb": self.total_kb(skip),
+            "claimed": self.claimed, "commit": self.commit,
         }
 
 
@@ -173,14 +190,31 @@ def _inside(path: str, directory: str) -> bool:
 def mounts_command(instance: Instance) -> str:
     """Prints ``type<TAB>name<TAB>source`` for each mount of the instance's containers."""
     fmt = '{{range .Mounts}}{{printf "%s\\t%s\\t%s\\n" .Type .Name .Source}}{{end}}'
+    return _inspect_each(instance, fmt)
+
+
+def container_ids_command(instance: Instance) -> str:
+    """Prints the ids of the instance's containers: Slipway's (by label), its compose project's, and a claimed
+    standalone container's (by id; on a host where it isn't, nothing)."""
     lists = [
         f"docker ps -aq --filter {q('label=slipway.instance=' + str(instance.id))}",
         f"docker ps -aq --filter {q('label=com.docker.compose.project=' + instance.compose_project)}",
     ]
+    if instance.claimed_container:
+        lists.append(f"docker ps -aq --filter {q('id=' + instance.claimed_container)}")
+    return " && ".join(lists)
+
+
+def _inspect_each(instance: Instance, fmt: str) -> str:
     return (
-        f"ids=$({' && '.join(lists)}) && "
+        f"ids=$({container_ids_command(instance)}) && "
         f"{{ [ -z \"$ids\" ] || printf '%s\\n' \"$ids\" | sort -u | xargs docker container inspect -f {q(fmt)}; }}"
     )
+
+
+def states_command(instance: Instance) -> str:
+    """Prints ``name<TAB>status<TAB>exit code<TAB>restarts`` for each of the instance's containers."""
+    return _inspect_each(instance, '{{printf "%s\\t%s\\t%d\\t%d\\n" .Name .State.Status .State.ExitCode .RestartCount}}')
 
 
 def volume_inspect_command(names: list[str]) -> str:
@@ -223,11 +257,17 @@ def _taken_test(path: str) -> str:
             f"&& [ -z \"$out\" ]; }}")
 
 
-def target_check_command(target_base: str, volumes: list[str], binds: list[str], *, need_image: bool) -> str:
+def target_check_command(target_base: str, volumes: list[str], binds: list[str], *, need_image: bool,
+                         project: str | None = None, label: str | None = None) -> str:
     """Prints a line for each thing in the way on the new host (``folder``, ``volume <n>``, ``bind <path>``,
-    ``empty <path>`` for an empty folder there already, ``nodocker``, ``noimage``)."""
+    ``empty <path>`` for an empty folder there already, ``project`` when containers of the compose ``project`` or
+    with the ``label`` exist there, ``nodocker``, ``noimage``)."""
     parts = ["docker version --format . >/dev/null 2>&1 || echo nodocker"]
     parts.append(f"if {_taken_test(target_base)}; then echo folder; fi")
+    filters = ([f"label=com.docker.compose.project={project}"] if project else []) + ([f"label={label}"] if label else [])
+    for f in filters:
+        # Compose would take over (and replace) another project's containers of the same name.
+        parts.append(f"[ -z \"$(docker ps -aq --filter {q(f)} 2>/dev/null)\" ] || echo project")
     for name in volumes:
         parts.append(f"docker volume inspect -f . {q(name)} >/dev/null 2>&1 && printf 'volume %s\\n' {q(name)}")
     for path in binds:
@@ -246,13 +286,37 @@ def _system(path: str) -> bool:
 
 async def build_plan(
     instance: Instance, target: Host, target_dir: str | None, src: ssh.RemoteSession, dst: ssh.RemoteSession,
+    *, commit: str | None = None, trial: bool = False,
 ) -> Plan:
-    """What migrating ``instance`` (on its own host) to ``target`` copies, and what stands in the way."""
+    """What migrating ``instance`` (on its own host) to ``target`` copies, and what stands in the way.
+
+    ``commit``: what the new host deploys (None: the running commit, or the branch's newest for a claimed
+    instance). ``trial``: the plan of a trial run, which leaves the old host running."""
     source_paths = paths_for(instance)
     with placed(instance, target, target_dir):
         target_paths = paths_for(instance)
     plan = Plan(instance.host, target, source_paths.base, target_paths.base,
-                running=instance.status == InstanceStatus.RUNNING)
+                running=instance.status == InstanceStatus.RUNNING, claimed=instance.claim_pending,
+                commit=commit or instance.current_commit_sha)
+    old = instance.host.name
+    if instance.claim_pending:
+        what = f"commit {plan.commit[:12]}, the one the last trial run used" if commit else \
+            f"the newest commit of {instance.branch}"
+        plan.notes.append(
+            f"Slipway has not deployed {instance.name} yet: the new host builds it from "
+            f"{instance.source_name} ({what}) with the instance's settings and variables. The containers on {old} "
+            "are not copied, only their data" + ("" if trial else f", and they stay on {old}, stopped"))
+        working_dir = (instance.claim or {}).get("working_dir")
+        if working_dir:
+            plan.notes.append(
+                f"Files in {working_dir} that the containers don't mount (the compose file, .env, build files) are "
+                f"not copied: the new host uses the repository's compose file ({instance.compose_file}) and the "
+                "instance's variables")
+    if trial:
+        plan.notes.append(
+            f"Trial run: {instance.name} keeps running on {old} and nothing there changes. Its data is read while "
+            "it runs, so a database writing during the copy may need to recover on the trial copy; the real "
+            "migration stops it first")
 
     status, output = await src.run(mounts_command(instance), check=False, timeout=60)
     if status:
@@ -291,6 +355,11 @@ async def build_plan(
             item.copy, item.note = False, "A system path of the host: not copied"
         elif any(c in path for c in ",:\n\t"):
             item.copy, item.note = False, "Slipway can't copy a path with a comma or colon in it; copy it by hand"
+        working_dir = (instance.claim or {}).get("working_dir") if instance.claim_pending else None
+        if item.copy and working_dir and _inside(path, posixpath.normpath(working_dir)):
+            item.note = (f"In the directory the project was started from: copied to {path} on the new host. If the "
+                         "compose file mounts it with a relative path (./...), the new host would mount a folder of "
+                         "the release instead, and the verify step stops the migration")
 
     named = [v for v in volumes.values() if v.copy]
     if named:
@@ -353,12 +422,18 @@ async def build_plan(
 
     vols = [i.name for i in plan.items if i.copy and i.kind == "volume"]
     bind_paths = [i.name for i in plan.items if i.copy and i.kind == "bind"]
-    _, output = await dst.run(target_check_command(target_paths.base, vols, bind_paths, need_image=bool(vols or bind_paths)),
-                              check=False, timeout=600)
+    command = target_check_command(target_paths.base, vols, bind_paths, need_image=bool(vols or bind_paths),
+                                   project=instance.compose_project, label=f"slipway.instance={instance.id}")
+    _, output = await dst.run(command, check=False, timeout=600)
     for line in output.splitlines():
         word, _, rest = line.strip().partition(" ")
         if word == "nodocker":
             plan.problems.append(f"Docker is not running on {target.name}, or {target.username} can't use it")
+        elif word == "project" and not any("containers already" in p for p in plan.problems):
+            plan.problems.append(
+                f"{target.name} already has containers of the compose project {instance.compose_project} or of "
+                f"{instance.name}: the deploy there would replace them. Remove them on {target.name} first"
+                + (" (a trial copy is removed from the instance page)" if instance.migration_trial else ""))
         elif word == "noimage":
             plan.problems.append(f"{target.name} could not pull {CLEANUP_IMAGE}, which Slipway copies volumes with")
         elif word == "folder":
@@ -376,7 +451,10 @@ async def build_plan(
                     else:
                         i.target_empty_dir = True
 
-    if instance.routes or instance.proxy_entries:
+    if trial and (instance.routes or instance.proxy_entries):
+        plan.notes.append(f"Switchyard is not changed: the hostnames keep pointing at {old}. Reach the trial copy "
+                          f"at {target.name}'s ports")
+    elif instance.routes or instance.proxy_entries:
         async with session_scope() as db:
             config = await switchyard.load_config(db)
         if config is None:
@@ -397,6 +475,7 @@ async def build_plan(
 
 async def check(
     instance_id: uuid.UUID, target_id: uuid.UUID, target_dir: str | None, *, connect: ConnectFactory | None = None,
+    commit: str | None = None, trial: bool = False,
 ) -> Plan:
     """``build_plan`` over fresh SSH sessions, on a copy of the instance no request's session tracks."""
     connect = connect or ssh.open_session
@@ -406,7 +485,23 @@ async def check(
     if instance is None or target is None:
         raise DeployError("The instance or the host is gone")
     async with connect(ssh.SSHTarget.from_host(instance.host)) as src, connect(ssh.SSHTarget.from_host(target)) as dst:
-        return await build_plan(instance, target, target_dir, src, dst)
+        return await build_plan(instance, target, target_dir, src, dst, commit=commit, trial=trial)
+
+
+async def trial_commit(db: Any, instance: Instance, target_id: uuid.UUID) -> str | None:
+    """For a claimed instance Slipway has not deployed: the commit of its latest successful trial run to
+    ``target_id`` since it was claimed, so the migration deploys exactly what the trial checked."""
+    if not instance.claim_pending:
+        return None
+    rows =(await db.scalars(select(Deployment).where(
+        Deployment.instance_id == instance.id, Deployment.kind == DeploymentKind.MIGRATE,
+        Deployment.status == DeploymentStatus.SUCCEEDED, Deployment.commit_sha.is_not(None),
+    ).order_by(Deployment.created_at.desc()).limit(20))).all()
+    for dep in rows:
+        m = dep.migration or {}
+        if m.get("trial") and m.get("target_host_id") == str(target_id):
+            return dep.commit_sha
+    return None
 
 
 # ------------------------------------------------------------------------- the run
@@ -463,16 +558,68 @@ def bind_undo_command(item: Item) -> str:
     return deployer._root_rm(q(parent), q(name))
 
 
+def verify_problems(states: str, mounts: str, copied: list[Item]) -> tuple[list[str], list[str]]:
+    """(problems, what was seen) from ``states_command`` and ``mounts_command`` run on the new host after the
+    deploy: every container is up (or ended cleanly) without restarting, and the copied volumes and paths are
+    mounted by one of them."""
+    problems: list[str] = []
+    seen: list[str] = []
+    rows = []
+    for line in states.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) == 4 and parts[2].lstrip("-").isdigit() and parts[3].isdigit():
+            rows.append((parts[0].lstrip("/"), parts[1], int(parts[2]), int(parts[3])))
+    if not rows:
+        problems.append("no container of the instance is there")
+    for name, state, code, restarts in rows:
+        seen.append(f"{name}: {state}" + (f", exit code {code}" if state in ("exited", "dead") else "")
+                    + (f", restarted {restarts} time(s)" if restarts else ""))
+        if state == "restarting" or restarts:
+            problems.append(f"{name} keeps restarting")
+        elif state in ("exited", "dead") and code != 0:
+            problems.append(f"{name} stopped with exit code {code}")
+        elif state in ("created", "paused"):
+            problems.append(f"{name} is {state}, not running")
+    if rows and not any(state == "running" for _, state, _, _ in rows):
+        problems.append("none of its containers is running")
+
+    volumes: set[str] = set()
+    binds: list[str] = []
+    for line in mounts.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        kind, name, source = (p.strip() for p in parts)
+        if kind == "volume" and name:
+            volumes.add(name)
+        elif kind == "bind" and source.startswith("/"):
+            binds.append(posixpath.normpath(source))
+    for item in copied:
+        if item.kind == "volume" and item.name not in volumes:
+            problems.append(f"no container mounts volume {item.name}, which was copied")
+        elif item.kind == "bind" and not any(b == item.name or _inside(item.name, b) or _inside(b, item.name)
+                                             for b in binds):
+            problems.append(f"no container mounts {item.name}, which was copied (does the compose file mount it "
+                            "with a relative path? use the absolute path)")
+    return problems, seen
+
+
 class _Run:
-    def __init__(self, deployment_id: uuid.UUID, job: deployer._Job, target: Host, target_dir: str | None,
-                 skip: set[str], sink: LogSink, steps: Steps, src: ssh.RemoteSession, dst: ssh.RemoteSession,
+    def __init__(self, deployment_id: uuid.UUID, job: deployer._Job, target: Host, migration: dict[str, Any],
+                 sink: LogSink, steps: Steps, src: ssh.RemoteSession, dst: ssh.RemoteSession,
                  connect: ConnectFactory, github: GitHubFactory) -> None:
         self.deployment_id, self.job, self.instance = deployment_id, job, job.instance
         self.source = job.instance.host
-        self.target, self.target_dir, self.skip, self.sink, self.steps = target, target_dir, skip, sink, steps
+        self.target, self.sink, self.steps = target, sink, steps
+        self.target_dir: str | None = migration.get("target_dir")
+        self.skip: set[str] = set(migration.get("skip") or [])
+        self.trial = bool(migration.get("trial"))
+        self.keep = bool(migration.get("keep"))
+        self.commit: str | None = migration.get("commit") or None  # a claimed instance's trial-run commit
         self.src, self.dst, self.connect, self.github = src, dst, connect, github
         self.previous = str(job.status_before or InstanceStatus.CREATED)
         self.stopped = False
+        self.recorded = False  # a trial: Instance.migration_trial names what is on the new host
         self.made_folder = False
         self.deploying = False
         self.made: list[Item] = []  # volumes and bind-mounted paths written on the new host
@@ -484,20 +631,50 @@ class _Run:
     @property
     def changed(self) -> bool:
         """Whether anything was changed yet (else a failure leaves nothing to undo)."""
-        return self.stopped or self.made_folder or bool(self.made)
+        return self.stopped or self.recorded or self.made_folder or bool(self.made)
 
     async def say(self, line: str) -> None:
         await self.sink.line(line)
 
+    # ---- the trial's record of what is on the new host
+
+    def trial_record(self, state: str, **extra: Any) -> dict[str, Any]:
+        with placed(self.instance, self.target, self.target_dir):
+            base = paths_for(self.instance).base
+        return {
+            "host_id": str(self.target.id), "host_name": self.target.name, "dir": base, "folder": self.made_folder,
+            "volumes": [i.name for i in self.made if i.kind == "volume"],
+            "binds": [{"path": i.name, "empty_dir": i.target_empty_dir} for i in self.made if i.kind == "bind"],
+            "containers": self.deploying, "deployment_id": str(self.deployment_id), "at": utcnow().isoformat(),
+            "state": state, **extra,
+        }
+
+    async def save_trial(self, record: dict[str, Any] | None) -> None:
+        async with session_scope() as db:
+            await db.execute(update(Instance).where(Instance.id == self.instance.id).values(migration_trial=record))
+        self.instance.migration_trial = record
+        self.recorded = record is not None
+
+    async def note_trial(self) -> None:
+        """Record what is about to be written on the new host, before it is written."""
+        if self.trial:
+            await self.save_trial(self.trial_record("running"))
+
+    # ---- the run
+
     async def run(self) -> CommitInfo:
-        inst, sha, steps = self.instance, self.instance.current_commit_sha, self.steps
+        inst, steps = self.instance, self.steps
+        sha = self.commit or inst.current_commit_sha
         async with steps.step("migrate_check"):
-            await self.say(f"Migrating {inst.name} from {self.source.name} to {self.target.name}")
-            if not sha:
+            verb = "Trial run: copying and deploying" if self.trial else "Migrating"
+            await self.say(f"{verb} {inst.name} from {self.source.name} to {self.target.name}")
+            if not sha and not inst.claim_pending:
                 raise DeployError(f"{inst.name} has no deployed commit to migrate; deploy it first")
-            if inst.claim_pending:
-                raise DeployError("A claimed instance moves once Slipway has deployed it; deploy it first")
-            plan = await build_plan(inst, self.target, self.target_dir, self.src, self.dst)
+            if inst.migration_trial:
+                raise DeployError(f"A trial copy of {inst.name} is on {inst.migration_trial.get('host_name')}: "
+                                  "remove it from the instance page first")
+            plan = await build_plan(inst, self.target, self.target_dir, self.src, self.dst, commit=self.commit,
+                                    trial=self.trial)
             for item in plan.items:
                 if item.copy and item.id not in self.skip:
                     await self.say(f"Will copy {item.label} ({size_text(item.size_kb)})")
@@ -509,7 +686,9 @@ class _Run:
             if blocking:
                 raise DeployError("Nothing was changed. " + "; ".join(blocking))
 
-        if self.previous == InstanceStatus.RUNNING:
+        if self.trial:
+            pass  # the old host keeps running: its data is read as it is
+        elif self.previous == InstanceStatus.RUNNING:
             async with steps.step("migrate_stop"):
                 await self.say(f"Stopping {inst.name} on {self.source.name}")
                 self.stopped = True  # set first: a stop that fails half way is started again by undo()
@@ -525,6 +704,7 @@ class _Run:
 
         source_paths = paths_for(inst)
         async with steps.step("migrate_copy"):
+            await self.note_trial()
             with placed(inst, self.target, self.target_dir):
                 target_paths = paths_for(inst)
                 await self.say(f"Preparing {target_paths.base} on {self.target.name}")
@@ -532,8 +712,11 @@ class _Run:
                 if status:
                     raise deployer.take_dir_error(inst, output)
                 self.made_folder = True
+                await self.note_trial()
                 await self.dst.run(f"mkdir -p {q(target_paths.releases)}")
             selected = plan.selected(self.skip)
+            if self.trial and selected:
+                await self.say(f"Reading the data while {inst.name} keeps running on {self.source.name}")
             for item in selected:
                 await self.copy(item, source_paths, target_paths)
             if not selected:
@@ -542,27 +725,59 @@ class _Run:
         with placed(inst, self.target, self.target_dir):
             inst.port_overrides = [o for o in inst.port_overrides or [] if not o.get("auto")]
             self.deploying = True
-            self.job.options["pin_commit"] = sha  # the commit the old host runs, not the branch's newest
-            await self.say(f"Deploying commit {sha[:12]} on {self.target.name}")
-            return await deployer._pipeline(self.deployment_id, self.job, self.sink, steps, self.connect, self.github)
+            await self.note_trial()
+            if sha:
+                self.job.options["pin_commit"] = sha
+                self.job.options["pin_why"] = (" (the commit the last trial run used)" if self.commit
+                                               else " (the commit the old host runs)")
+                await self.say(f"Deploying commit {sha[:12]} on {self.target.name}")
+            else:
+                await self.say(f"Deploying the newest commit of {inst.branch} on {self.target.name}: Slipway's first "
+                               f"build of {inst.name}")
+            token = deployer.records_frozen.set(self.trial)  # a trial never writes the instance's ports
+            try:
+                commit = await deployer._pipeline(self.deployment_id, self.job, self.sink, steps, self.connect,
+                                                  self.github)
+            finally:
+                deployer.records_frozen.reset(token)
+            await self.verify()
+        return commit
 
     async def copy(self, item: Item, source: InstancePaths, target: InstancePaths) -> None:
         await self.say(f"Copying {item.label} ({size_text(item.size_kb)})")
+        if item.kind in ("volume", "bind"):
+            self.made.append(item)
+            await self.note_trial()
         if item.kind == "volume":
-            self.made.append(item)
             await self.dst.run(volume_create_command(item), timeout=120)
-        elif item.kind == "bind":
-            self.made.append(item)
         read, write = copy_commands(item, source, target)
         started = time.monotonic()
         copied = await self.src.pipe_to(self.dst, read, write, on_progress=_Progress(self.sink, item.size_kb))
         self.copied.append(item)
         await self.say(f"  {size_text(copied // 1024)} copied in {time.monotonic() - started:.0f}s")
 
-    async def undo(self) -> str:
-        """Put things back after a failure; returns the instance's status."""
+    async def verify(self) -> None:
+        """The new containers stay up and use what was copied; else the migration fails (and is undone)."""
         inst = self.instance
-        await self.say(f"Undoing: removing what was copied to {self.target.name}")
+        async with self.steps.step("migrate_verify"):
+            await self.say(f"Letting the containers run for {SETTLE_SECONDS:.0f}s, then checking them on "
+                           f"{self.target.name}")
+            await asyncio.sleep(SETTLE_SECONDS)
+            _, states = await self.dst.run(states_command(inst), check=False, timeout=120)
+            _, mounts = await self.dst.run(mounts_command(inst), check=False, timeout=120)
+            problems, seen = verify_problems(states, mounts, self.copied)
+            for line in seen:
+                await self.say(f"  {line}")
+            if problems:
+                raise DeployError(f"The check on {self.target.name} failed: " + "; ".join(problems))
+            used = [i.label for i in self.copied if i.kind != "folder"]
+            await self.say("The containers are up" + (f" and use {', '.join(used)}" if used else ""))
+
+    # ---- after a failure, or at the end of a trial
+
+    async def remove_from_target(self) -> list[str]:
+        """Remove what this run put on the new host; returns what could not be removed."""
+        inst = self.instance
         with placed(inst, self.target, self.target_dir):
             target_paths = paths_for(inst)
             todo = []
@@ -575,14 +790,48 @@ class _Run:
                 todo.append((f"volume {item.name}", f"docker volume rm {q(item.name)} >/dev/null"))
             else:
                 todo.append((item.name, bind_undo_command(item)))
+        left = []
         for what, command in todo:
             try:
                 status, output = await self.dst.run(command, check=False, timeout=600)
             except ssh.SSHError as exc:
                 status, output = 1, str(exc)
             if status:
+                left.append(what)
                 await self.say(f"Warning: could not remove {what} on {self.target.name} "
-                               f"({deployer._last_line(output) or 'no output'}); remove it by hand")
+                               f"({deployer._last_line(output) or 'no output'})")
+        return left
+
+    async def end_trial(self, *, failed: bool, commit: str | None = None) -> str | None:
+        """Remove the trial copy (or keep it, after a success with ``keep``). Returns a warning, or None."""
+        inst = self.instance
+        rows = inst.published_ports if inst.build_source == BuildSource.COMPOSE else inst.ports
+        trial_ports = [dict(r) for r in rows or []]  # what the trial copy published, before the instance's come back
+        for key, value in self.saved_ports.items():  # only the in-memory copy changed: the DB never did
+            setattr(inst, key, value)
+        if not failed and self.keep:
+            await self.save_trial(self.trial_record("kept", commit=commit, ports=trial_ports))
+            return None
+        await self.say(f"Removing the trial copy from {self.target.name}")
+        left = await self.remove_from_target()
+        if left:
+            warning = f"Could not remove {', '.join(left)} on {self.target.name}"
+            await self.save_trial(self.trial_record("left", warning=warning))
+            return warning
+        await self.save_trial(None)
+        await self.say(f"Removed the trial copy from {self.target.name}")
+        return None
+
+    async def undo(self) -> str:
+        """Put things back after a failure; returns the instance's status."""
+        inst = self.instance
+        if self.trial:
+            await self.end_trial(failed=True)
+            return self.previous
+        await self.say(f"Undoing: removing what was copied to {self.target.name}")
+        left = await self.remove_from_target()
+        if left:
+            await self.say(f"Remove {', '.join(left)} on {self.target.name} by hand before migrating again")
 
         try:
             async with session_scope() as db:
@@ -612,13 +861,24 @@ class _Run:
                 "binds": [i.name for i in self.copied if i.kind == "bind"],
                 "deployment_id": str(self.deployment_id), "at": utcnow().isoformat(),
             }
+            values: dict[str, Any] = {}
+            if inst.claim_pending:
+                # The claimed containers stay on the old host, stopped, with the rest of the old copy; the claim
+                # is done: from here on the instance is what Slipway deployed on the new host.
+                migrated_from["claimed"] = {k: v for k, v in (inst.claim or {}).items()
+                                            if k in ("kind", "name", "container_id", "container_name", "working_dir")}
+                values["claim"] = {**(inst.claim or {}), "replaced": True, "replaced_at": utcnow().isoformat(),
+                                   "replaced_by": "migration"}
             async with session_scope() as db:
                 await db.execute(update(Instance).where(Instance.id == inst.id).values(
                     host_id=self.target.id, deploy_dir=self.target_dir, migrated_from=migrated_from,
                     port_overrides=inst.port_overrides or [],  # without the ports Slipway moved on the old host
+                    **values,
                 ))
             inst.host, inst.host_id, inst.deploy_dir, inst.migrated_from = (
                 self.target, self.target.id, self.target_dir, migrated_from)
+            if "claim" in values:
+                inst.claim = values["claim"]
             await self.say(f"{inst.name} now runs on {self.target.name}")
         if not (inst.routes or inst.proxy_entries):
             await steps.skip("proxy", "No hostnames")
@@ -649,6 +909,8 @@ async def run_migration(
     sink = LogSink(deployment_id, hide=job.hide)
     steps = Steps(deployment_id, job.steps, sink)
     migration = dict(job.options.get("migration") or {})
+    trial = bool(migration.get("trial"))
+    what = "Trial run" if trial else "Migration"
     previous = str(job.status_before or InstanceStatus.CREATED)
 
     async def ended(status: DeploymentStatus, line: str, error: str | None, left: str, *, short: bool = False) -> None:
@@ -659,16 +921,16 @@ async def run_migration(
 
     target = await _load_target(job)
     if target is None or target.id == job.instance.host_id:
-        await ended(DeploymentStatus.FAILED, "Migration failed: the new host is gone, or is the instance's own host",
+        await ended(DeploymentStatus.FAILED, f"{what} failed: the new host is gone, or is the instance's own host",
                     "The new host is not available", previous)
         return
     run: _Run | None = None
+    warning: str | None = None
     try:
         await sink.line(f"Connecting to {job.instance.host.name} and {target.name}")
         async with connect(ssh.SSHTarget.from_host(job.instance.host)) as src, \
                 connect(ssh.SSHTarget.from_host(target)) as dst:
-            run = _Run(deployment_id, job, target, migration.get("target_dir"), set(migration.get("skip") or []),
-                       sink, steps, src, dst, connect, github)
+            run = _Run(deployment_id, job, target, migration, sink, steps, src, dst, connect, github)
             try:
                 commit = await run.run()
             except BaseException as exc:
@@ -679,25 +941,44 @@ async def run_migration(
                         status = await asyncio.wait_for(asyncio.shield(run.undo()), 300) if cancelled else await run.undo()
                     except Exception as undo_exc:
                         log.warning("Undoing migration %s failed: %s", deployment_id, undo_exc)
-                        await sink.line(f"Warning: undoing the migration failed: {undo_exc}")
-                        status = InstanceStatus.FAILED
+                        await sink.line(f"Warning: undoing the {what.lower()} failed: {undo_exc}")
+                        status = previous if trial else InstanceStatus.FAILED
                 raise _Undone(status) from exc
-            await run.switch()
+            if trial:
+                async with steps.step("migrate_trial_end"):
+                    warning = await run.end_trial(failed=False, commit=commit.sha)
+            else:
+                await run.switch()
     except _Undone as undone:
         exc = undone.__cause__
         if isinstance(exc, asyncio.CancelledError):
-            await ended(DeploymentStatus.CANCELLED, "Migration interrupted: Slipway is shutting down", "Interrupted",
+            await ended(DeploymentStatus.CANCELLED, f"{what} interrupted: Slipway is shutting down", "Interrupted",
                         undone.status, short=True)
             raise exc from None
-        log.info("Migration %s failed: %s", deployment_id, sink.scrub(str(exc)))
-        await ended(DeploymentStatus.FAILED, f"Migration failed: {exc}", str(exc), undone.status)
+        log.info("%s %s failed: %s", what, deployment_id, sink.scrub(str(exc)))
+        tail = (f" {job.instance.name} kept running on {job.instance.host.name}; nothing there was changed."
+                if trial else "")
+        await ended(DeploymentStatus.FAILED, f"{what} failed: {exc}.{tail}", str(exc), undone.status)
         return
     except asyncio.CancelledError:
-        await ended(DeploymentStatus.CANCELLED, "Migration interrupted: Slipway is shutting down", "Interrupted",
+        await ended(DeploymentStatus.CANCELLED, f"{what} interrupted: Slipway is shutting down", "Interrupted",
                     previous, short=True)
         raise
     except Exception as exc:  # connecting failed: nothing was changed
-        await ended(DeploymentStatus.FAILED, f"Migration failed: {exc}. Nothing was changed.", str(exc), previous)
+        await ended(DeploymentStatus.FAILED, f"{what} failed: {exc}. Nothing was changed.", str(exc), previous)
+        return
+    if trial:
+        inst = job.instance
+        if inst.migration_trial and inst.migration_trial.get("state") == "kept":
+            line = (f"Trial run succeeded. The trial copy keeps running on {target.name}, apart from {inst.name} on "
+                    f"{inst.host.name}: check it, then remove it from the instance page before migrating.")
+        else:
+            line = (f"Trial run succeeded: {inst.name} can move to {target.name}. "
+                    + (warning + "; remove it there by hand." if warning else "The trial copy was removed."))
+        await sink.line(line)
+        await steps.close()
+        await sink.close()
+        await deployer._finish(deployment_id, DeploymentStatus.SUCCEEDED, status=previous)
         return
     await sink.line(f"Migration succeeded. The stopped copy on {job.instance.migrated_from['host_name']} stays "
                     "there until you remove it from the instance page.")
@@ -733,18 +1014,95 @@ async def remove_old_copy(instance_id: uuid.UUID, *, connect: ConnectFactory | N
     if host is None:
         return f"{old.get('host_name', 'The old host')} is no longer in Slipway, so its copy was not touched"
     notes: list[str] = []
+    claimed = old.get("claimed") or {}
+    claimed_id = str(claimed.get("container_id") or "")
     with placed(instance, host, old.get("dir")):
         warning = await deployer.destroy(instance, connect=connect)
         if warning:
             notes.append(warning)
         volumes = [v for v in old.get("volumes") or [] if _VOLUME_NAME.match(v)]
-        if volumes:
+        if volumes or claimed_id:
             async with connect(ssh.SSHTarget.from_host(host)) as remote:
+                if claimed_id:
+                    if not _CONTAINER_ID.match(claimed_id):
+                        raise DeployError(f"Invalid claimed container id {claimed_id!r}")
+                    # The claimed standalone container carries no Slipway label, so destroy() can't find it. Its
+                    # volumes go below with the others the migration copied, never with -v.
+                    status, output = await remote.run(
+                        f"if docker container inspect {claimed_id} >/dev/null 2>&1; then docker rm -f {claimed_id}; fi",
+                        check=False, timeout=120)
+                    if status:
+                        notes.append(f"Kept the claimed container {claimed.get('container_name') or claimed_id[:12]} "
+                                     f"on {host.name} ({deployer._last_line(output) or 'no output'})")
                 for name in volumes:
                     status, output = await remote.run(f"docker volume rm {q(name)}", check=False, timeout=120)
                     if status:
                         notes.append(f"Kept volume {name} on {host.name} ({deployer._last_line(output) or 'in use?'})")
+    if claimed.get("working_dir"):
+        notes.append(f"Kept {claimed['working_dir']} on {host.name}, the directory the claimed project was started from")
     if old.get("binds"):
         notes.append(f"Kept {', '.join(old['binds'])} on {host.name}: Slipway does not delete paths outside the "
                      "instance's folder")
     return " ".join(notes) or None
+
+
+# --------------------------------------------------------------- the trial copy
+
+
+def _owned_dir_test(base: str, instance_id: uuid.UUID) -> str:
+    """Shell test: ``base`` is missing, or marked as this instance's folder (never remove another's)."""
+    marker = q(f"{base}/{deployer.MARKER_FILE}")
+    return f"{{ [ ! -e {q(base)} ] || [ \"$(head -n 1 {marker} 2>/dev/null)\" = {q(str(instance_id))} ]; }}"
+
+
+async def remove_trial_copy(instance_id: uuid.UUID, *, connect: ConnectFactory | None = None) -> str | None:
+    """Remove what a trial run left on its host (``Instance.migration_trial``): the containers and images, the
+    folder (only while it is marked as this instance's), and the volumes and paths the trial wrote there, which
+    were missing or empty before it. Nothing on the instance's own host is touched. Returns a note when there was
+    nothing to remove (the host is gone from Slipway), else None. Does not clear the record: the caller does, with
+    its audit entry.
+
+    Raises ``TrialCopyLeft`` naming what could not be removed, ``DeployError``/``ssh.SSHError`` when the host
+    can't be reached.
+    """
+    connect = connect or ssh.open_session
+    async with session_scope() as db:
+        instance = await db.get(Instance, instance_id)
+        trial = dict(instance.migration_trial or {}) if instance else {}
+        host = await db.get(Host, uuid.UUID(trial["host_id"])) if trial.get("host_id") else None
+    if instance is None or not trial:
+        return None
+    if host is None:
+        return f"{trial.get('host_name', 'The host')} is no longer in Slipway, so the trial copy was not touched"
+    if host.id == instance.host_id:
+        raise DeployError(f"{instance.name} itself runs on {host.name} now: Slipway won't remove anything there")
+    left: list[str] = []
+    async with connect(ssh.SSHTarget.from_host(host)) as remote:
+        with placed(instance, host, trial.get("dir")):
+            paths = paths_for(instance)
+            todo: list[tuple[str, str]] = []
+            if trial.get("containers", True):
+                todo.append(("containers", deployer.teardown_command(instance)))
+            if trial.get("folder", True):
+                todo.append((paths.base, f"{_owned_dir_test(paths.base, instance.id)} || "
+                                         "{ echo 'it belongs to another instance'; exit 1; }; "
+                                         f"{deployer._remove_base_command(paths)}"))
+        for name in trial.get("volumes") or []:
+            if _VOLUME_NAME.match(name):
+                todo.append((f"volume {name}", f"docker volume rm {q(name)} >/dev/null"))
+        for bind in trial.get("binds") or []:
+            path = posixpath.normpath(str(bind.get("path") or ""))
+            if path.startswith("/") and not _system(path) and posixpath.dirname(path) != path:
+                item = Item(f"bind:{path}", "bind", path, target_empty_dir=bool(bind.get("empty_dir")))
+                todo.append((path, bind_undo_command(item)))
+        for what, command in todo:
+            status, output = await remote.run(command, check=False, timeout=600)
+            if status:
+                left.append(f"{what} ({deployer._last_line(output) or 'no output'})")
+    if left:
+        raise TrialCopyLeft(f"Could not remove on {host.name}: {'; '.join(left)}")
+    return None
+
+
+class TrialCopyLeft(DeployError):
+    """Part of a trial copy could not be removed (the message names it); the rest was."""
