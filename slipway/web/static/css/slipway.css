@@ -869,3 +869,6 @@ a.provider-chip:hover { text-decoration: underline; }
 .filter-chip { height: 34px; padding: 0 12px; color: var(--text); }
 .filter-chip:hover { text-decoration: none; background: var(--surface-hover); }
 .pager { justify-content: space-between; align-items: center; }
+
+/* The instance page's Switchyard card: a failed read shows its callout inside the card's padding. */
+#switchyard-records > .callout { margin: 0 20px 20px; }

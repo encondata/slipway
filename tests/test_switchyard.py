@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 import httpx
 import pytest
 from sqlalchemy import select, update
 
+from slipway.db.base import utcnow
 from slipway.db.session import get_sessionmaker
 from slipway.models import AppSetting, Deployment, Host, Instance, Repository
 from slipway.services import deployer, switchyard
@@ -344,6 +346,68 @@ async def test_sync_endpoint_and_delete_remove_the_hosts(client, fake_sy):
     r = await admin_client.delete(f"/api/v1/instances/{inst_id}?purge=false")
     assert r.status_code == 204, r.text
     assert fake_sy.hosts == {} and fake_sy.applies[-1] == "Slipway: web"
+
+
+async def test_proxy_records_show_the_host_and_its_certificate(client, fake_sy):
+    await _configure()
+    dep_id = await _seed_routes([ROUTE, {**ROUTE, "hostname": "b.example.com", "container": 9}])  # b: not published
+    await login(client, "admin@example.com")
+    await deployer.run_deployment(dep_id, connect=_connect(FakeRemote()), github=FakeGitHub)
+    inst_id = (await _get(Deployment, dep_id)).instance_id
+    hid = next(iter(fake_sy.hosts))
+    soon = (utcnow() + timedelta(days=40, hours=1)).isoformat().replace("+00:00", "Z")
+    fake_sy.hosts[hid]["certs"] = [{"domain": "app.example.com", "state": "valid", "issuer": "R11",
+                                    "source": "acme-v02.api.letsencrypt.org-directory", "not_after": soon}]
+    fake_sy.cert_rows = [{"domain": "app.example.com", "host_id": hid, "tls_mode": "auto", "state": "valid", "issuer": "R11",
+                          "not_after": soon, "last_error": {"message": "rate limited", "at": soon}}]
+
+    r = await client.get(f"/api/v1/instances/{inst_id}/proxy")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["configured"] and data["certificate_errors"] and data["url"] == "https://sy.example.test"
+    app, b = data["records"]
+    assert app["found"] and app["ours"] and app["switchyard_id"] == hid and app["link"] == f"https://sy.example.test/#/hosts/{hid}"
+    assert app["upstreams"] == ["http://10.0.0.1:8080"] and app["tls_mode"] == "auto" and app["force_https"]
+    cert = app["cert"]
+    assert (cert["state"], cert["authority"], cert["issuer"], cert["days_left"]) == ("valid", "Let's Encrypt", "R11", 40)
+    assert cert["last_error"]["message"] == "rate limited"
+    assert b == {"hostname": "b.example.com", "found": False}
+    assert not any(c.method != "GET" for c in fake_sy.api_calls()[-2:])  # reading changes nothing
+
+    # A key without certs.list still shows the status from the hosts list.
+    fake_sy.denied.add("GET /api/certificates")
+    data = (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()
+    assert not data["certificate_errors"] and data["records"][0]["cert"]["last_error"] is None
+    assert data["records"][0]["cert"]["state"] == "valid"
+
+    # A host someone else took over is shown as theirs.
+    fake_sy.hosts[hid]["notes"] = ""
+    assert (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()["records"][0]["owner"] == "someone else"
+
+    fake_sy.denied.add("GET /api/hosts")
+    r = await client.get(f"/api/v1/instances/{inst_id}/proxy")
+    assert r.status_code == 502 and "lacks the operation" in r.text
+
+    page = await client.get(f"/instances/{inst_id}")
+    assert f'data-load="/api/v1/instances/{inst_id}/proxy"' in page.text
+
+
+async def test_proxy_records_when_switchyard_is_not_set_up(client, fake_sy):
+    await _seed_routes([ROUTE])
+    await login(client, "admin@example.com")
+    async with get_sessionmaker()() as db:
+        inst_id = await db.scalar(select(Instance.id))
+    r = await client.get(f"/api/v1/instances/{inst_id}/proxy")
+    assert r.status_code == 200 and r.json() == {"configured": False, "url": "", "records": [], "certificate_errors": False}
+    assert fake_sy.calls == []
+
+
+def test_certificate_authority():
+    assert switchyard.authority("acme-v02.api.letsencrypt.org-directory", "R11") == "Let's Encrypt"
+    assert switchyard.authority("acme-staging-v02.api.letsencrypt.org-directory", "(STAGING) Ersatz") == "Let's Encrypt"
+    assert switchyard.authority("local", "Caddy Local Authority - ECC Intermediate") == "Caddy's local CA"
+    assert switchyard.authority("acme.zerossl.com-v2-dv90", "ZeroSSL ECC") == "ZeroSSL"
+    assert switchyard.authority("", "") == ""
 
 
 # --------------------------------------------------------------------- owners

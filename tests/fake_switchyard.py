@@ -62,6 +62,7 @@ class FakeSwitchyard:
         self.fail_on: dict[tuple[str, int], int] = {}  # (method, n-th call of it) -> status
         self.counts: dict[str, int] = {}  # calls per method so far
         self._after: list[list[Any]] = []  # [call prefix, calls left to skip, action]
+        self.cert_rows: list[dict] = []  # GET /api/certificates; a host's "certs" are kept on the host
 
     # ------------------------------------------------------------------ seams
 
@@ -153,6 +154,8 @@ class FakeSwitchyard:
                 del self.hosts[hid]
                 self._changed()
                 return httpx.Response(204)
+        if path == "/certificates" and request.method == "GET":
+            return httpx.Response(200, json=self.cert_rows)
         if path == "/config/preview":
             pending = self.changes > 0 or self.version is None
             last = {"n": self.version, "result": "ok"} if self.version else None

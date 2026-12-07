@@ -35,6 +35,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -236,6 +237,10 @@ class SwitchyardClient:
 
     async def apply(self, note: str) -> dict[str, Any]:
         return await self._call("POST", "/api/config/apply", {"note": note[:200]}, timeout=90)
+
+    async def certificates(self) -> list[dict[str, Any]]:
+        """Certificate rows by domain, with Caddy's last error for each (needs ``certs.list``)."""
+        return await self._call("GET", "/api/certificates") or []
 
 
 async def check_connection(config: SwitchyardConfig) -> str:
@@ -688,3 +693,113 @@ async def sync_and_store(instance: Instance, *, say: Log, remove_all: bool = Fal
             await db.execute(update(Instance).where(Instance.id == instance.id).values(proxy_entries=entries))
     instance.proxy_entries = entries
     return entries
+
+
+# -------------------------------------------------------------------------- inspect
+
+
+def hostnames(instance: Instance) -> list[str]:
+    """Every hostname ``instance`` has in Switchyard or wants there: its routes (and slipway.yml's), then
+    any its last sync left behind (such as one that could not be removed)."""
+    names = [r.get("hostname") for r in instance.routes or []]
+    if instance.build_source == BuildSource.APP:
+        names += [r.get("hostname") for r in (instance.app_state or {}).get("routes") or []]
+    names += [e.get("hostname") for e in instance.proxy_entries or []]
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def authority(source: str | None, issuer: str | None) -> str:
+    """Who issued a certificate, from Caddy's issuer folder (``source``) and the CA's common name."""
+    s = (source or "").lower()
+    if "letsencrypt" in s:
+        return "Let's Encrypt"
+    if "zerossl" in s:
+        return "ZeroSSL"
+    if s == "local" or (issuer or "").startswith("Caddy Local Authority"):
+        return "Caddy's local CA"
+    return issuer or source or ""
+
+
+def _days_left(not_after: str | None) -> int | None:
+    if not not_after:
+        return None
+    try:
+        when = datetime.fromisoformat(not_after)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return int((when - utcnow()).total_seconds() // 86400)
+
+
+def _cert(hostname: str, host: dict[str, Any], rows: dict[tuple[str, int], dict[str, Any]]) -> dict[str, Any]:
+    """``hostname``'s certificate as Switchyard reports it: its status on the host row, with the
+    certificates page's last error and covering wildcard when the key can read that page."""
+    status = next((c for c in host.get("certs") or [] if c.get("domain") == hostname), None) or {}
+    row = rows.get((hostname, host.get("id"))) or {}
+    state = row.get("state") or status.get("state") or ("not_needed" if host.get("tls_mode") == "off" else "unknown")
+    not_after = row.get("not_after") or status.get("not_after")
+    issuer, source = row.get("issuer") or status.get("issuer"), status.get("source")
+    error = row.get("last_error") or None
+    return {
+        "state": state, "authority": authority(source, issuer), "issuer": issuer or "", "source": source or "",
+        "not_after": not_after, "days_left": _days_left(not_after), "wildcard": row.get("wildcard") or "",
+        "last_error": {"message": str(error.get("message") or ""), "at": error.get("at")} if error else None,
+    }
+
+
+async def inspect(instance: Instance, *, config: SwitchyardConfig | None = None,
+                  client: SwitchyardClient | None = None) -> dict[str, Any]:
+    """What Switchyard holds now for each of ``instance``'s hostnames: the host record and its certificate.
+
+    Read-only. ``configured`` is False when Switchyard is not set up. Raises SwitchyardError when the
+    hosts can't be read; the certificates page (for renewal errors) is optional, since older keys
+    lack ``certs.list``: ``certificate_errors`` says whether it was read.
+    """
+    names = hostnames(instance)
+    if config is None:
+        async with session_scope() as db:
+            config = await load_config(db)
+    if config is None:
+        return {"configured": False, "url": "", "records": [], "certificate_errors": False}
+    sy = client or SwitchyardClient(config)
+    try:
+        hosts = await sy.list_hosts() if names else []
+        rows: dict[tuple[str, int], dict[str, Any]] = {}
+        read_errors = False
+        if names:
+            try:
+                rows = {(r.get("domain"), r.get("host_id")): r for r in await sy.certificates()}
+                read_errors = True
+            except SwitchyardError as exc:
+                if exc.status_code not in (401, 403, 404):
+                    log.warning("reading Switchyard's certificates: %s", exc)
+    finally:
+        if client is None:
+            await sy.__aexit__(None, None, None)
+
+    by_id = {h.get("id"): h for h in hosts}
+    by_domain = {d: h for h in hosts for d in h.get("domains") or []}
+    previous = {e.get("hostname"): e for e in instance.proxy_entries or []}
+    owner = Owner.of(instance)
+    records = []
+    for name in names:
+        host = by_id.get(previous.get(name, {}).get("switchyard_id"))
+        if host is None or name not in (host.get("domains") or []):
+            host = by_domain.get(name)
+        if host is None:
+            records.append({"hostname": name, "found": False})
+            continue
+        ours = owned_by(host, owner)
+        records.append({
+            "hostname": name, "found": True, "switchyard_id": host.get("id"),
+            "link": f"{config.url}/#/hosts/{host.get('id')}",
+            "ours": ours, "owner": "" if ours else describe_owner(host),
+            "enabled": bool(host.get("enabled", True)), "type": host.get("type") or "proxy",
+            "domains": list(host.get("domains") or []),
+            "upstreams": [f"{u.get('scheme') or 'http'}://{u.get('host')}:{u.get('port')}" for u in host.get("upstreams") or []],
+            "tls_mode": host.get("tls_mode") or "", "force_https": bool(host.get("force_https")),
+            "hsts": bool(host.get("hsts")), "updated_at": host.get("updated_at"),
+            "cert": _cert(name, host, rows),
+        })
+    return {"configured": True, "url": config.url, "records": records, "certificate_errors": read_errors}

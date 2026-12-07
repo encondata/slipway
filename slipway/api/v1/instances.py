@@ -756,6 +756,17 @@ async def sync_proxy(instance_id: uuid.UUID, ctx: Writer, request: Request, db: 
     return out
 
 
+@router.get("/{instance_id}/proxy")
+async def proxy_records(instance_id: uuid.UUID, ctx: Reader, db: DB) -> dict[str, Any]:
+    """What Switchyard holds now for the instance's hostnames: each host record and its certificate. Read-only."""
+    instance = await _get(db, instance_id)
+    await db.commit()  # release the DB connection during the HTTP calls
+    try:
+        return await switchyard.inspect(instance)
+    except switchyard.SwitchyardError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+
+
 @router.post("/{instance_id}/deploy", status_code=202)
 async def deploy(
     instance_id: uuid.UUID, ctx: Deployer, request: Request, db: DB, body: DeployIn | None = None

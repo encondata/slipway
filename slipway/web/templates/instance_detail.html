@@ -215,6 +215,16 @@
   {% endif %}
 </div>
 
+{% if not member and (instance.routes or (app and app_state.routes) or instance.proxy_entries) %}
+<section class="card">
+  <div class="card-head"><span class="head-icon">{{ icon("globe", "i-lg") }}</span><div><h2>Switchyard</h2><p>Each hostname's record and certificate, read live from Switchyard</p></div>
+    <span class="spacer"></span><button class="btn btn-sm" data-reload-target="#switchyard-records">{{ icon("sync", "i-sm") }} Refresh</button></div>
+  <div id="switchyard-records" data-load="/api/v1/instances/{{ instance.id }}/proxy" data-render="switchyard_records">
+    <div class="card-body"><p class="muted" style="margin: 0">Reading Switchyard…</p></div>
+  </div>
+</section>
+{% endif %}
+
 {% if auth.can(Perm.LOGS_READ) and live %}
 <section class="card">
   <div class="card-head"><span class="head-icon">{{ icon("logs", "i-lg") }}</span><div><h2>Container logs</h2><p>Last 200 lines</p></div>
