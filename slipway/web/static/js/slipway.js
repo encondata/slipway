@@ -692,6 +692,8 @@
       el.innerHTML = parts.join("");
     },
     readme(el, data) { el.textContent = (data && data.content) || "This repository has no README."; },
+    // GET /instances/{id}/proxy: each hostname's Switchyard host record and its certificate, read live.
+    switchyard_records(el, data) { el.innerHTML = switchyardRecordsHtml(data); },
     // GET /environments/{id}/traffic/plan (§10.7): the Traffic card's rows, or (data-mode="list") the Activate
     // dialog's plan list, whose blockers keep the dialog's button disabled. Nothing is changed by reading it.
     traffic_plan(el, data) {
@@ -728,6 +730,54 @@
       if (standby && !standby._grow) { standby._grow = true; standby.addEventListener("change", fill); }
     },
   };
+
+  // ---------------------------------------------------- Switchyard on the instance page
+  const CERT_STATE = {
+    valid: ["Valid", "success"], expiring: ["Expiring soon", "warning"], expired: ["Expired", "error"],
+    pending: ["Not issued yet", "warning"], not_needed: ["No TLS", ""], unknown: ["Unknown", ""],
+  };
+  const TLS_MODE = { auto: "Automatic (HTTP challenge)", dns: "DNS challenge", internal: "Caddy's local CA", off: "Off" };
+
+  function switchyardRecordsHtml(data) {
+    if (!data || !data.configured) {
+      return '<div class="card-body"><p class="muted" style="margin: 0">Switchyard is not set up (Settings → Integrations), so these hostnames are not published.</p></div>';
+    }
+    const records = data.records || [];
+    if (!records.length) return '<div class="card-body"><p class="muted" style="margin: 0">No hostnames.</p></div>';
+    const rows = records.map((r) => {
+      const name = `<strong class="mono">${esc(r.hostname)}</strong>`;
+      if (!r.found) {
+        return `<tr><td>${name}</td><td colspan="3"><span class="badge warning">Not in Switchyard</span> <span class="subtle">Sync the proxy, or deploy, to publish it.</span></td></tr>`;
+      }
+      const flags = [];
+      if (!r.enabled) flags.push('<span class="badge warning">Disabled</span>');
+      if (!r.ours) flags.push(`<span class="badge error" title="Slipway changes only hosts it made for this instance">Belongs to ${esc(r.owner)}</span>`);
+      const others = (r.domains || []).filter((d) => d !== r.hostname);
+      const record = `<a href="${esc(r.link)}" target="_blank" rel="noopener">Host #${esc(r.switchyard_id)}</a> ${flags.join(" ")}` +
+        `<div class="subtle mono">${esc(r.type)} → ${esc((r.upstreams || []).join(", ") || "no upstream")}</div>` +
+        (others.length ? `<div class="subtle">Also serves ${others.map((d) => `<span class="mono">${esc(d)}</span>`).join(", ")}</div>` : "") +
+        `<div class="subtle">TLS: ${esc(TLS_MODE[r.tls_mode] || r.tls_mode || "—")}${r.force_https ? " · HTTPS forced" : ""}${r.hsts ? " · HSTS" : ""}</div>`;
+      const c = r.cert || {};
+      const st = CERT_STATE[c.state] || [c.state || "Unknown", ""];
+      let cert = `<span class="badge ${st[1]}">${esc(st[0])}</span>`;
+      if (c.authority) cert += `<div class="subtle">${esc(c.authority)}${c.issuer && c.issuer !== c.authority ? ` (${esc(c.issuer)})` : ""}</div>`;
+      if (c.wildcard) cert += `<div class="subtle">Covered by <span class="mono">${esc(c.wildcard)}</span></div>`;
+      if (c.last_error && c.last_error.message) {
+        cert += `<div class="subtle" style="color: var(--error-text)" title="${esc(c.last_error.at ? utc(c.last_error.at) : "")}">Last error: ${esc(c.last_error.message)}</div>`;
+      }
+      let expires = '<span class="subtle">—</span>';
+      if (c.not_after) {
+        const d = c.days_left;
+        const left = d === null || d === undefined ? "" : d < 0 ? `expired ${-d} day${d === -1 ? "" : "s"} ago` : d === 0 ? "today" : `in ${d} day${d === 1 ? "" : "s"}`;
+        expires = `<span class="nowrap">${esc(utc(c.not_after))}</span>${left ? `<div class="subtle">${esc(left)}</div>` : ""}`;
+      }
+      return `<tr><td>${name}</td><td>${record}</td><td>${cert}</td><td>${expires}</td></tr>`;
+    });
+    const foot = data.certificate_errors ? "" :
+      '<div class="card-foot"><span class="subtle">Give Slipway\'s Switchyard key the <code>certs.list</code> operation to see certificate errors and wildcards here.</span></div>';
+    return '<div class="table-wrap"><table class="table"><thead><tr><th>Hostname</th><th>Switchyard record</th><th>Certificate</th><th>Expires</th></tr></thead><tbody>' +
+      rows.join("") + "</tbody></table></div>" + foot;
+  }
 
   // ---------------------------------------------------- DigitalOcean (P4 §12, §17.2-17.5)
   const DO_KIND = {
