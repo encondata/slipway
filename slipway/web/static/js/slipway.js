@@ -6,7 +6,7 @@
  *   <form data-omit-unchanged="field ...">                 (leave those fields out of the body unless the user changed them)
  *   <button data-open="dialog-id">, <button data-close>
  *   <pre data-deploy-log="/api/v1/deployments/<id>">       (live build log)
- *   <div data-load="/api/v1/..." data-render="containers|unmanaged|logs|readme">
+ *   <div data-load="/api/v1/..." data-render="containers|unmanaged|host_ports|logs|readme">
  *   <button data-claim="<n>"> in the unmanaged list opens #claim-dialog filled from that group
  *   <button data-copy="text"> / data-copy-target="#el"
  *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields)
@@ -660,6 +660,60 @@
         }).join("") + "</tbody></table></div>";
     },
     logs(el, data) { el.textContent = (data && data.output) || "No log output yet."; el.scrollTop = el.scrollHeight; },
+    // GET /hosts/{id}/ports: each host port in use, what holds it and the environment it belongs to.
+    host_ports(el, data) {
+      const ds = el.dataset;
+      const rows = (data && data.ports) || [];
+      const showEnv = ds.canEnvironments !== undefined;
+      const parts = [];
+      if (data && data.warning) parts.push(`<div class="card-body"><div class="callout warning">${esc(data.warning)}</div></div>`);
+      if (!rows.length) {
+        const none = data && data.live ? "Nothing listens on a port on this host." : "Slipway keeps no ports for instances here.";
+        parts.push(`<div class="card-body"><p class="muted">${none}</p></div>`);
+        el.innerHTML = parts.join("");
+        return;
+      }
+      const port = (r) => `<span class="mono"><strong>${r.port}${r.port_end ? "-" + r.port_end : ""}</strong>/${esc(r.protocol)}</span>` +
+        (r.declared && r.declared !== r.port ? `<br><span class="subtle" title="The compose file asks for ${r.declared}; it was in use">moved from ${r.declared}</span>` : "");
+      const target = (r) => {
+        const bits = [];
+        if (r.service) bits.push(esc(r.service));
+        if (r.container_port) bits.push(`→ ${r.container_port}`);
+        return bits.length ? `<br><span class="subtle mono">${bits.join(" ")}</span>` : "";
+      };
+      const usedBy = (r) => {
+        if (r.kind === "instance") {
+          const name = r.instance ? `<a href="/instances/${esc(r.instance.id)}"><strong>${esc(r.instance.name)}</strong></a>` : "<strong>A Slipway instance</strong>";
+          return name + target(r);
+        }
+        if (r.kind === "container") {
+          const name = r.container ? `<strong class="mono">${esc(r.container)}</strong>` : "<strong>A container</strong>";
+          const note = r.project ? `compose · <span class="mono">${esc(r.project)}</span>` : "container";
+          return `${name} <span class="subtle">${note}</span>${r.container_port ? `<br><span class="subtle mono">→ ${r.container_port}</span>` : ""}`;
+        }
+        return '<span class="muted">A process on the host</span>';
+      };
+      const slotChip = (e) => {
+        if (!e.slot) return "";
+        if (e.slot === "data") return ' <span class="chip slot-chip data" title="The data server">Data</span>';
+        const name = e.slot.charAt(0).toUpperCase() + e.slot.slice(1);
+        return e.active ? ` <span class="chip slot-chip live" title="Takes the traffic">${esc(name)} · Live</span>`
+          : ` <span class="chip slot-chip" title="Doesn't take traffic">${esc(name)} · Idle</span>`;
+      };
+      const env = (r) => {
+        const e = r.environment;
+        if (!e) return '<span class="subtle">—</span>';
+        return `<a href="/environments/${esc(e.id)}"><strong>${esc(e.name)}</strong></a>${e.deleted ? ' <span class="badge">Deleted</span>' : ""}${slotChip(e)}`;
+      };
+      const state = (r) => r.live
+        ? '<span class="badge success">In use</span>'
+        : '<span class="badge plain" title="Slipway keeps this port for the instance; nothing holds it right now">Kept</span>';
+      parts.push('<div class="table-wrap"><table class="table host-ports"><thead><tr><th>Port</th><th>Used by</th>' +
+        (showEnv ? "<th>Environment</th>" : "") + "<th>State</th></tr></thead><tbody>" +
+        rows.map((r) => `<tr><td>${port(r)}</td><td>${usedBy(r)}</td>${showEnv ? `<td>${env(r)}</td>` : ""}<td>${state(r)}</td></tr>`).join("") +
+        "</tbody></table></div>");
+      el.innerHTML = parts.join("");
+    },
     // GET /instances/{id}/backups?check=true. The rows match the server-rendered ones (pages.backup_present).
     backups(el, data) {
       const ds = el.dataset;

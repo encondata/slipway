@@ -270,6 +270,52 @@ def parse_scan(
     return result
 
 
+@dataclass(frozen=True)
+class Published:
+    """A host port (or range) a running container publishes, as ``docker ps`` shows it."""
+
+    name: str  # the container's name
+    label: str  # its slipway.instance label, "" when it has none
+    project: str  # its compose project, "" when it has none
+    protocol: str
+    first: int
+    last: int
+    container: int  # the container port the first host port goes to
+
+
+def scan_usage(output: str) -> tuple[set[tuple[int, str]], list[Published]]:
+    """Read ``SCAN_COMMAND`` output for the host page: (listening sockets, ports containers publish).
+
+    A container published on both IPv4 and IPv6 is listed once. Lines it does not recognise are skipped.
+    """
+    sockets: set[tuple[int, str]] = set()
+    published: dict[tuple[str, str, int, int], Published] = {}
+    for line in output.splitlines():
+        if line.startswith("proc "):
+            parts = line.split()
+            if len(parts) != 3 or ":" not in parts[2]:
+                continue
+            try:
+                port = int(parts[2].rsplit(":", 1)[1], 16)
+            except ValueError:
+                continue
+            if port:
+                sockets.add((port, "udp" if parts[1].startswith("udp") else "tcp"))
+        elif line.startswith("docker\t"):
+            parts = line.split("\t", 4)
+            if len(parts) != 5:
+                continue
+            _, label, project, name, text_ = parts
+            for m in _DOCKER_PORT_RE.finditer(text_):
+                if m.group(5) not in PROTOCOLS:
+                    continue
+                first = int(m.group(1))
+                last = min(int(m.group(2) or first), 65535)
+                key = (name, m.group(5), first, last)
+                published.setdefault(key, Published(name, label, project, m.group(5), first, last, int(m.group(3))))
+    return sockets, sorted(published.values(), key=lambda p: (p.first, p.protocol, p.name))
+
+
 # ------------------------------------------------------------------------ planning
 
 

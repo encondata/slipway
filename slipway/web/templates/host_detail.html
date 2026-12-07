@@ -164,6 +164,15 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
 </section>
 {% endif %}
 
+<section class="card">
+  <div class="card-head"><span class="head-icon">{{ icon("globe", "i-lg") }}</span>
+    <div><h2>Ports in use</h2><p>Live from {{ host.name }}: the host ports its containers publish and its processes listen on, with the instance and environment that hold each. Ports Slipway keeps for a stopped instance are listed too.</p></div>
+    <span class="spacer"></span><button class="btn btn-sm" data-reload-target="#host-ports">{{ icon("sync", "i-sm") }} Refresh</button></div>
+  <div id="host-ports" data-load="/api/v1/hosts/{{ host.id }}/ports" data-render="host_ports"{% if auth.can(Perm.INSTANCES_READ) %} data-can-instances{% endif %}{% if auth.can(Perm.ENVIRONMENTS_READ) %} data-can-environments{% endif %}>
+    <div class="card-body"><p class="muted">Loading…</p></div>
+  </div>
+</section>
+
 {% if auth.can(Perm.INSTANCES_READ) %}
 {% set can_repos = auth.can(Perm.REPOS_READ) %}
 <section class="card">
