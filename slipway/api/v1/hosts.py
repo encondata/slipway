@@ -21,6 +21,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from slipway.api.deps import DB, Auth, not_found, require
 from slipway.core.permissions import Perm
 from slipway.models import (
+    BuildSource,
     Deployment,
     DeploymentStatus,
     Environment,
@@ -33,7 +34,7 @@ from slipway.models import (
     ProviderAccount,
 )
 from slipway.schemas import HostCreate, HostOut, HostSetupIn, HostSetupOut, HostUpdate, host_out
-from slipway.services import audit, data, deployer, hosts, provisioning, ssh
+from slipway.services import audit, data, deployer, hosts, ports, provisioning, ssh
 from slipway.services.auth import AuthContext
 from slipway.services.hosts import check_host
 
@@ -41,6 +42,8 @@ router = APIRouter(prefix="/hosts", tags=["hosts"])
 
 Reader = Annotated[AuthContext, require(Perm.HOSTS_READ)]
 Writer = Annotated[AuthContext, require(Perm.HOSTS_WRITE)]
+
+open_session = ssh.open_session  # replaced in tests
 
 
 def _apply_credentials(host: Host, body: HostCreate | HostUpdate) -> None:
@@ -442,3 +445,129 @@ async def reset_host_key(host_id: uuid.UUID, ctx: Writer, request: Request, db: 
     audit.record(db, "host.key_reset", actor=ctx.user, target=host, summary=f"Reset pinned key {old} for {host.name}", request=request)
     await db.commit()
     return await _out(db, host)
+
+
+# ------------------------------------------------------------------ ports in use
+
+
+def _recorded_ports(inst: Instance) -> list[dict[str, Any]]:
+    """The host ports Slipway holds for the instance: as configured (Dockerfile, image) or as last published."""
+    if inst.status == InstanceStatus.CREATED:
+        return []
+    rows = inst.ports if inst.build_source in (BuildSource.DOCKERFILE, BuildSource.IMAGE) else inst.published_ports
+    out = []
+    for p in rows or []:
+        try:
+            host = int(p["host"])
+            container = int(p["container"]) if p.get("container") is not None else None
+            declared = int(p["declared"]) if p.get("declared") is not None else None
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({"port": host, "protocol": "udp" if p.get("protocol") == "udp" else "tcp",
+                    "service": p.get("service"), "container_port": container, "declared": declared})
+    return out
+
+
+def _owner_of(pub: ports.Published, instances: list[Instance]) -> Instance | None:
+    """The instance a running container belongs to: by its label, its compose project, or its claimed name."""
+    for inst in instances:
+        if pub.label and pub.label == str(inst.id):
+            return inst
+    for inst in instances:
+        if pub.project and pub.project in {inst.compose_project, *deployer.app_known_projects(inst)}:
+            return inst
+        if inst.claimed_container and pub.name == inst.running_container_name:
+            return inst
+    return None
+
+
+def _port_rows(
+    instances: list[Instance], sockets: set[tuple[int, str]] | None, published: list[ports.Published],
+) -> list[dict[str, Any]]:
+    """One row per port in use (or kept for an instance), with what uses it. ``sockets`` None: not scanned."""
+    rows: dict[tuple[int, str, str], dict[str, Any]] = {}
+
+    def row(port: int, protocol: str, owner: str, **fields: Any) -> dict[str, Any]:
+        base = {"port": port, "port_end": None, "protocol": protocol, "live": False, "kind": "process",
+                "instance": None, "service": None, "container_port": None, "declared": None,
+                "container": None, "project": None}
+        return rows.setdefault((port, protocol, owner), {**base, **fields})
+
+    by_id = {str(i.id): i for i in instances}
+    for pub in published:
+        inst = _owner_of(pub, instances)
+        owner = f"instance:{inst.id}" if inst else f"container:{pub.name}"
+        r = row(pub.first, pub.protocol, owner, kind="instance" if inst else "container",
+                instance=str(inst.id) if inst else None, container=pub.name, project=pub.project or None,
+                container_port=pub.container)
+        r["live"] = True
+        if pub.last != pub.first:
+            r["port_end"] = pub.last
+    for inst in instances:
+        for rec in _recorded_ports(inst):
+            r = row(rec["port"], rec["protocol"], f"instance:{inst.id}", kind="instance", instance=str(inst.id))
+            for key in ("service", "container_port", "declared"):
+                if rec[key] is not None and r[key] is None:
+                    r[key] = rec[key]
+            if sockets and (rec["port"], rec["protocol"]) in sockets:
+                r["live"] = True  # e.g. a container on the host network: no published port, but the socket is open
+    covered = {(p, r["protocol"]) for r in rows.values() if r["live"]
+               for p in range(r["port"], (r["port_end"] or r["port"]) + 1)}
+    for port, protocol in sorted(sockets or ()):
+        if (port, protocol) not in covered:
+            row(port, protocol, "process")["live"] = True
+    out = sorted(rows.values(), key=lambda r: (r["port"], r["protocol"], r["kind"] != "instance", r["container"] or ""))
+    for r in out:
+        r["instance"] = by_id.get(r["instance"]) if r["instance"] else None
+    return out
+
+
+def _port_view(r: dict[str, Any], ctx: AuthContext) -> dict[str, Any]:
+    """A row as the API returns it. Without instances:read, which instance or container is left out; without
+    environments:read, which environment."""
+    inst: Instance | None = r.pop("instance")
+    see_instances, see_envs = ctx.can(Perm.INSTANCES_READ), ctx.can(Perm.ENVIRONMENTS_READ)
+    r["instance"] = {"id": str(inst.id), "name": inst.name, "status": str(inst.status)} \
+        if inst is not None and see_instances else None
+    r["environment"] = None
+    env = inst.environment if inst is not None else None
+    if env is not None and see_envs:
+        r["environment"] = {"id": str(env.id), "name": env.name, "slot": str(inst.slot) if inst.slot else None,
+                            "active": env.active_slot_id == inst.id, "deleted": env.is_deleted}
+    if not see_instances:
+        r["container"] = r["project"] = None
+        r["service"] = None
+    return r
+
+
+@router.get("/{host_id}/ports")
+async def list_ports(host_id: uuid.UUID, ctx: Reader, db: DB) -> dict[str, Any]:
+    """The host ports in use on the host, read live over SSH, and the ones Slipway keeps for its instances.
+
+    Each row says what holds the port: a Slipway instance (and the environment it is a slot of), another
+    container, or a process on the host. When the host can't be read, the rows Slipway recorded come back
+    with ``live`` false and ``warning`` says why.
+    """
+    host = await _get(db, host_id)
+    instances = list((await db.scalars(select(Instance).where(Instance.host_id == host.id).order_by(Instance.name))).all())
+    warning: str | None = None
+    sockets: set[tuple[int, str]] | None = None
+    published: list[ports.Published] = []
+    if not ssh.host_is_built(host):
+        warning = "The host isn't built yet"
+    elif not host.is_pinned:
+        warning = "Verify the connection to read the ports in use on the host"
+    else:
+        await db.commit()  # release the DB connection during SSH
+        try:
+            async with open_session(ssh.SSHTarget.from_host(host)) as remote:
+                _, output = await remote.run(ports.SCAN_COMMAND, check=False, timeout=60)
+            sockets, published = ports.scan_usage(output)
+        except ssh.HostNotBuilt:
+            warning = "The host isn't built yet"
+        except ssh.SSHError as exc:
+            warning = f"Could not read the host: {exc}"
+    if warning:
+        warning += ". Showing the ports Slipway keeps for its instances."
+    rows = [_port_view(r, ctx) for r in _port_rows(instances, sockets, published)]
+    return {"live": sockets is not None, "warning": warning, "ports": rows}
