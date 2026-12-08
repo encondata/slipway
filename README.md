@@ -237,7 +237,8 @@ instance page links to its own logs.
 - **Per host:** *Send logs to Tideline* on the host page (needs `hosts:write`, and a verified connection).
   Slipway registers the host as a Tideline source named after it (`POST /api/sources/register`), writes the
   agent's `compose.yaml` and `vector.yaml` (fetched from Tideline's `/agent/`) and a private `.env` with the
-  ingest key over SFTP to `<deploy root>/tideline-agent` (`/mnt/user/appdata/tideline-agent` on Unraid), and
+  ingest key over SFTP to `<deploy root>/tideline-agent` (on Unraid, `/mnt/user/appdata/tideline-agent` when
+  the deploy root is in RAM, outside `/mnt` and `/boot`), and
   runs `docker compose up -d` there. The key is never on a command line or in a log.
 - **Updates:** after each background host check, Slipway compares the agent files Tideline serves (and the URL
   and source name) with what it installed, and installs again when they differ or the agent's container isn't

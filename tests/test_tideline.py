@@ -238,6 +238,15 @@ async def test_turning_on_needs_tideline_and_a_verified_host(admin_client):
 # ------------------------------------------------------------------------ names and links
 
 
+def test_the_agent_never_lives_in_unraids_ram():
+    assert tideline.agent_dir(Host(deploy_root="/opt/slipway", os_info="Ubuntu 26.04.1 LTS")) == "/opt/slipway/tideline-agent"
+    assert tideline.agent_dir(Host(deploy_root="/opt/slipway", os_info="Unraid 7.4.1")) == \
+        "/mnt/user/appdata/tideline-agent"
+    assert tideline.agent_dir(Host(deploy_root="/mnt/cache/apps", os_info="Unraid 7.4.1")) == \
+        "/mnt/cache/apps/tideline-agent"
+    assert tideline.agent_dir(Host(deploy_root="/mnt2", os_info="Unraid 7.4.1")) == "/mnt/user/appdata/tideline-agent"
+
+
 def test_source_names_follow_tidelines_rule():
     assert tideline.source_name(Host(name="hsl-plano-docker-01")) == "hsl-plano-docker-01"
     assert tideline.source_name(Host(name="Plano Tower")) == "plano-tower"
