@@ -9,7 +9,8 @@ on (``Host.log_agent["enabled"]``) gets the agent in ``<deploy root>/tideline-ag
   host), which answers with a fresh ingest key; Tideline retires the previous key of the same label ten minutes
   later, so the running agent hands over without losing lines;
 * it writes the two files and a private ``.env`` (``TIDELINE_URL``, ``TIDELINE_KEY``, ``TIDELINE_HOST``) over
-  SFTP, never on a command line, and runs ``docker compose up -d``.
+  SFTP, never on a command line, and runs ``docker compose up -d``. On Unraid, a deploy root that lives in RAM
+  (outside ``/mnt`` and ``/boot``) is not used: the agent goes in ``/mnt/user/appdata/tideline-agent``.
 
 ``sync`` runs when the toggle is turned on, on **Reinstall**, and after each background host check. It
 reinstalls only when the agent's files, the Tideline URL or the source name changed since the last install, or
@@ -122,8 +123,18 @@ def source_name(host: Host) -> str:
     return name if SOURCE_RE.match(name) else "host-" + hashlib.sha256(host.name.encode()).hexdigest()[:8]
 
 
+# On Unraid only /mnt and /boot survive a restart (the rest is in RAM), so an agent under a deploy root
+# elsewhere would be gone after the next one.
+UNRAID_APPDATA = "/mnt/user/appdata"
+
+
 def agent_dir(host: Host) -> str:
-    return posixpath.join(host.deploy_root or "/opt/slipway", AGENT_DIR)
+    root = posixpath.normpath(host.deploy_root or "/opt/slipway")
+    if (host.os_info or "").startswith("Unraid") and not any(
+        root == top or root.startswith(top + "/") for top in ("/mnt", "/boot")
+    ):
+        root = UNRAID_APPDATA
+    return posixpath.join(root, AGENT_DIR)
 
 
 def instance_app(instance: Instance) -> str:
