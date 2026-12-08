@@ -154,6 +154,42 @@
     </div>
   </form>
 </section>
+
+<section class="card" id="tideline-card">
+  <div class="card-head"><span class="head-icon accent">{{ icon("logs", "i-lg") }}</span>
+    <div><h2>Tideline</h2><p>Host logs. On each host with <em>Send logs to Tideline</em> on, Slipway installs Tideline's log agent, registers the host as a source and keeps the agent up to date. Instance pages link to their logs.</p></div>
+    <span class="spacer"></span>
+    {% if tl.configured %}<span class="badge success">Connected</span>{% else %}<span class="badge">Not set up</span>{% endif %}
+  </div>
+  <form class="card-body stack" style="gap: 16px" method="post" action="/js-required"
+        data-form="PUT /api/v1/settings/tideline" data-success="Tideline settings saved" data-then="reload">
+    <div class="form-grid">
+      <div class="field span-2">
+        <label for="tl-url">Tideline URL</label>
+        <input class="input mono" id="tl-url" name="url" value="{{ tl.url }}" placeholder="https://tideline.example.com" required autocomplete="off" spellcheck="false">
+        <span class="help">Slipway calls Tideline's API here, and the agents on your hosts send their logs here, so every host must reach it.</span>
+      </div>
+      <div class="field">
+        <label for="tl-token">API token</label>
+        <input class="input mono" id="tl-token" name="token" type="password" autocomplete="new-password" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"
+          pattern="tdt_[A-Za-z0-9_\-]{20,200}" title="A Tideline API token: tdt_ followed by the rest of the token"
+          placeholder="{{ 'Saved; leave empty to keep it' if tl.has_token else 'tdt_…' }}" {{ '' if tl.has_token else 'required' }}>
+        <span class="help">{% if tl.token_prefix %}Saved token: <code>{{ tl.token_prefix }}…</code>, as Tideline lists it. {% endif %}Encrypted at rest and never shown again.</span>
+      </div>
+    </div>
+    <div class="callout">{{ icon("info") }}<div>In Tideline, make a token under <strong>API tokens</strong> named <code>slipway</code> with the role <strong>editor</strong> (register sources, make keys, search). Saving checks it with Tideline.</div></div>
+    <div class="row" style="gap: 8px; flex-wrap: wrap">
+      <button class="btn btn-primary" type="submit">{{ icon("check") }} Save</button>
+      {% if tl.configured %}
+      <a class="btn" href="{{ tl.url }}/" target="_blank" rel="noopener">{{ icon("external", "i-sm") }} Open Tideline</a>
+      <button class="btn" type="button" data-api="POST /api/v1/settings/tideline/test" data-success-field="message">{{ icon("sync", "i-sm") }} Test</button>
+      <button class="btn btn-danger" type="button" data-api="PUT /api/v1/settings/tideline" data-body='{"clear": true}'
+        data-confirm="Remove the Tideline integration?" data-success="Tideline removed" data-then="reload"
+        {% if tl_users %}disabled title="Hosts {{ tl_users|join(', ') }} send their logs to Tideline; turn that off on them first"{% endif %}>Remove</button>
+      {% endif %}
+    </div>
+  </form>
+</section>
 {% endif %}
 
 {% if can_accounts %}

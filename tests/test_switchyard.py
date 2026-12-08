@@ -589,3 +589,74 @@ async def test_the_fakes_seams(monkeypatch):
     assert fake.api_calls()[0] == "POST /api/hosts" and fake.api_calls()[0].body["domains"] == ["a.example.com"]
     assert [c.method for c in fake.api_calls()] == ["POST", "PUT", "PUT", "POST", "POST", "GET", "GET"]
     assert "changed" in fake.calls
+
+
+async def test_adopt_takes_over_a_host_made_by_hand(client, fake_sy):
+    await _configure()
+    dep_id = await _seed_routes([ROUTE])
+    hand = fake_sy.add(domains=["app.example.com"], notes="made by hand",
+                       upstreams=[{"scheme": "http", "skip_tls_verify": False, "host": "10.9.9.9", "port": 80}])
+    await login(client, "admin@example.com")
+    await deployer.run_deployment(dep_id, connect=_connect(FakeRemote()), github=FakeGitHub)
+    inst_id = (await _get(Deployment, dep_id)).instance_id
+    assert (await _get(Instance, inst_id)).proxy_entries[0]["state"] == "error"  # the deploy left the host alone
+    record = (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()["records"][0]
+    assert (record["ours"], record["owner"], record["unmarked"], record["adopt_problem"]) == (False, "someone else", True, None)
+    page = await client.get(f"/instances/{inst_id}")
+    assert f'data-instance="{inst_id}" data-can-adopt="1"' in page.text
+
+    r = await client.post(f"/api/v1/instances/{inst_id}/proxy/adopt", json={"hostname": "App.Example.com"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["ok"] and data["switchyard_id"] == hand["id"] and "warning" not in data
+    assert data["log"][0] == f"Proxy: adopted Switchyard host #{hand['id']} for app.example.com"
+    host = fake_sy.hosts[hand["id"]]
+    assert host["notes"].startswith(f"{switchyard.MARKER}: instance web ({inst_id})") and host["notes"].endswith("made by hand")
+    assert host["upstreams"][0]["host"] == "10.0.0.1" and host["upstreams"][0]["port"] == 8080
+    assert len(fake_sy.hosts) == 1 and fake_sy.applies[-1] == "Slipway: web" and fake_sy.changes == 0
+    assert (await _get(Instance, inst_id)).proxy_entries[0]["state"] == "live"
+    record = (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()["records"][0]
+    assert record["ours"] and not record["unmarked"]
+
+    # Adopting it again changes nothing in Switchyard.
+    puts = len([c for c in fake_sy.api_calls() if c.method == "PUT"])
+    r = await client.post(f"/api/v1/instances/{inst_id}/proxy/adopt", json={"hostname": "app.example.com"})
+    assert r.status_code == 200 and len([c for c in fake_sy.api_calls() if c.method == "PUT"]) == puts
+
+
+async def test_adopt_refuses_hosts_a_sync_would_reshape_or_that_are_marked(client, fake_sy):
+    await _configure()
+    await _seed_routes([ROUTE])
+    await login(client, "admin@example.com")
+    async with get_sessionmaker()() as db:
+        inst_id = await db.scalar(select(Instance.id))
+    url = f"/api/v1/instances/{inst_id}/proxy/adopt"
+
+    r = await client.post(url, json={"hostname": "other.example.com"})
+    assert r.status_code == 400 and "not one of web's hostnames" in r.text
+    r = await client.post(url, json={"hostname": "app.example.com"})
+    assert r.status_code == 404 and "No Switchyard host serves app.example.com" in r.text
+
+    host = fake_sy.add(domains=["app.example.com", "www.example.com"])
+    r = await client.post(url, json={"hostname": "app.example.com"})
+    assert r.status_code == 409 and "also serves www.example.com" in r.text
+    record = (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()["records"][0]
+    assert record["unmarked"] and "also serves www.example.com" in record["adopt_problem"]
+
+    host.update(domains=["app.example.com"], type="redirect")
+    r = await client.post(url, json={"hostname": "app.example.com"})
+    assert r.status_code == 409 and "is a redirect host" in r.text
+
+    other = switchyard.Owner("instance", uuid.uuid4(), "shop")
+    host.update(type="proxy", notes=switchyard.marker(other))
+    r = await client.post(url, json={"hostname": "app.example.com"})
+    assert r.status_code == 409 and "belongs to instance shop" in r.text
+    record = (await client.get(f"/api/v1/instances/{inst_id}/proxy")).json()["records"][0]
+    assert not record["unmarked"] and record["adopt_problem"] is None
+    assert not any(c.method == "PUT" for c in fake_sy.api_calls())
+
+    # Not deployed yet: adopting only marks the host; the first deploy publishes it.
+    host.update(notes="")
+    r = await client.post(url, json={"hostname": "app.example.com"})
+    assert r.status_code == 200 and "entries" not in r.json()
+    assert switchyard.owned_by(fake_sy.hosts[host["id"]], inst_id) and fake_sy.applies == []

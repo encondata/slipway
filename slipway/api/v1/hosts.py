@@ -15,6 +15,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -34,7 +35,7 @@ from slipway.models import (
     ProviderAccount,
 )
 from slipway.schemas import HostCreate, HostOut, HostSetupIn, HostSetupOut, HostUpdate, host_out
-from slipway.services import audit, data, deployer, hosts, ports, provisioning, ssh
+from slipway.services import audit, data, deployer, hosts, ports, provisioning, ssh, tideline
 from slipway.services.auth import AuthContext
 from slipway.services.hosts import check_host
 
@@ -433,6 +434,45 @@ async def check(host_id: uuid.UUID, ctx: Auth, request: Request, db: DB) -> Host
     if checked is None:
         raise not_found("Host")
     return await _out(db, checked)
+
+
+class LogAgentIn(BaseModel):
+    enabled: bool
+    # Install again even when nothing changed (a new ingest key, the files written again).
+    reinstall: bool = False
+
+
+@router.put("/{host_id}/log-agent", status_code=202)
+async def set_log_agent(host_id: uuid.UUID, body: LogAgentIn, ctx: Writer, request: Request, db: DB) -> HostOut:
+    """Send the host's logs to Tideline, or stop. Slipway installs (or removes) Tideline's agent in the
+    background; the host's ``log_agent.status`` follows it. A host an environment made (a droplet, a VM) may send
+    its logs too, once it is built."""
+    host = await _get(db, host_id)
+    _not_while_setting_up(host)
+    await _refuse_owned(db, host, "check")
+    state = dict(host.log_agent or {})
+    if body.enabled:
+        if await tideline.load_config(db) is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Set up Tideline under Settings → Integrations first")
+        if not host.is_pinned:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"Verify the connection to {host.name} first")
+        was_on = bool(state.get("enabled"))
+        host.log_agent = {**state, "enabled": True, "status": tideline.INSTALLING, "error": None}
+        summary = (f"Reinstalled Tideline's log agent on {host.name}" if was_on
+                   else f"Turned on sending {host.name}'s logs to Tideline")
+        job = tideline.sync(host.id, force=body.reinstall or not was_on)
+    else:
+        if not state:
+            return await _out(db, host)
+        host.log_agent = {**state, "enabled": False, "status": tideline.REMOVING, "error": None}
+        summary = f"Turned off sending {host.name}'s logs to Tideline: removing the agent"
+        job = tideline.remove(host.id)
+    flag_modified(host, "log_agent")
+    audit.record(db, "host.log_agent", actor=ctx.user, target=host, summary=summary, request=request,
+                 details={"enabled": body.enabled, "source": tideline.source_name(host)})
+    await db.commit()
+    tideline.in_background(job)
+    return await _out(db, host)
 
 
 @router.post("/{host_id}/reset-host-key")

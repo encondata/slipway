@@ -56,7 +56,7 @@ from slipway.models import (
 )
 from slipway.services import analytics as deploy_analytics
 from slipway.schemas import BackupOut, SnapshotOut, provider_account_out, seeding_needs_download
-from slipway.services import cloudflare, data, deployer, do_rules, environments, host_metrics, machines, migrate, provisioning, registry, self_move, snapshots, ssh, switchyard, updates
+from slipway.services import cloudflare, data, deployer, do_rules, environments, host_metrics, machines, migrate, provisioning, registry, self_move, snapshots, ssh, switchyard, tideline, updates
 from slipway.services import hosts as host_rules
 from slipway.services import provider_accounts as accounts_service
 from slipway.services.auth import AuthContext
@@ -657,6 +657,7 @@ async def host_detail(request: Request, db: DB, ctx: PageAuth, host_id: uuid.UUI
     return await render(
         request, db, "host_detail.html", ctx, host=host, instances=instances, claim_repos=claim_repos, env_slots=env_slots,
         root_in_ram=deployer.ram_backed(host, host.deploy_root), hv=view, setup_steps=provisioning.STEPS,
+        agent=tideline.state_view(host), tideline_url=await tideline.configured_url(db),
     )
 
 
@@ -776,6 +777,7 @@ async def instance_detail(request: Request, db: DB, ctx: PageAuth, instance_id: 
         folder_in_ram=bool(folder) and instance.host is not None and deployer.ram_backed(instance.host, folder),
         active_job=await data.active_job(db, instance.id),
         d=None if member else await data_view(db, ctx, instance), member=member,
+        logs_url=tideline.instance_logs_url(await tideline.configured_url(db), instance),
     )
 
 
@@ -2624,7 +2626,7 @@ async def settings_integrations(request: Request, db: DB, ctx: PageAuth) -> HTML
     context: dict[str, Any] = {"can_settings": ctx.can(Perm.SETTINGS_WRITE), "can_accounts": ctx.can(Perm.PROVIDERS_READ)}
     if context["can_settings"]:
         row = await db.scalar(select(AppSetting).where(AppSetting.key == switchyard.SETTING_KEY))
-        from slipway.api.v1.settings import _cloudflare_out, _dns_users
+        from slipway.api.v1.settings import _cloudflare_out, _dns_users, tideline_out, tideline_users
 
         cf_row = await db.scalar(select(AppSetting).where(AppSetting.key == cloudflare.SETTING_KEY))
         context.update(
@@ -2632,6 +2634,8 @@ async def settings_integrations(request: Request, db: DB, ctx: PageAuth) -> HTML
             sy_key_prefix=(row.secret or "")[: switchyard.KEY_PREFIX_LEN] if row else "",
             required_operations=switchyard.REQUIRED_OPERATIONS,
             cf=_cloudflare_out(cf_row), cf_users=await _dns_users(db),
+            tl=tideline_out(await db.scalar(select(AppSetting).where(AppSetting.key == tideline.SETTING_KEY))),
+            tl_users=await tideline_users(db),
         )
     if context["can_accounts"]:
         context.update(cards=await account_cards(db), do_regions=sorted(do_rules.SPACES_REGIONS))

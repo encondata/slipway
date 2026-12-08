@@ -54,6 +54,7 @@ from slipway.schemas import (
     InstanceOut,
     InstanceUpdate,
     MigrateIn,
+    ProxyAdoptIn,
     ResetIn,
     RestoreIn,
     SnapshotOut,
@@ -745,15 +746,56 @@ async def sync_proxy(instance_id: uuid.UUID, ctx: Writer, request: Request, db: 
     async def say(line: str) -> None:
         lines.append(line)
 
-    entries = await switchyard.sync_and_store(instance, say=say)
+    out = await _sync_proxy(instance, say)
     audit.record(db, "instance.proxy_sync", actor=ctx.user, target=instance,
                  summary=f"Synced hostnames of {instance.name} with Switchyard", details={"log": lines[:50]}, request=request)
     await db.commit()
-    out: dict[str, Any] = {"ok": all(e["state"] != "error" for e in entries), "entries": entries, "log": lines}
+    return {**out, "log": lines}
+
+
+async def _sync_proxy(instance: Instance, say: switchyard.Log) -> dict[str, Any]:
+    """``sync_and_store``, answered as the proxy routes answer: ``ok``, the entries and any warning."""
+    entries = await switchyard.sync_and_store(instance, say=say)
+    out: dict[str, Any] = {"ok": all(e["state"] != "error" for e in entries), "entries": entries}
     problems = [f"{e['hostname']}: {e['message']}" for e in entries if e["state"] != "live"]
     if problems:
         out["warning"] = "; ".join(problems)
     return out
+
+
+@router.post("/{instance_id}/proxy/adopt")
+async def adopt_proxy(instance_id: uuid.UUID, body: ProxyAdoptIn, ctx: Writer, request: Request, db: DB) -> dict[str, Any]:
+    """Take over the Switchyard host serving one of the instance's hostnames that Slipway did not create.
+
+    Slipway marks the host as the instance's, then (once the instance is deployed) syncs the proxy, which
+    sets the host's upstream and TLS mode as a deploy does.
+    """
+    instance = await _get(db, instance_id)
+    if instance.environment_id is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{_env_name(instance)}'s names are published by the environment")
+    hostname = body.hostname.strip().lower().rstrip(".")
+    if hostname not in switchyard.hostnames(instance):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{hostname} is not one of {instance.name}'s hostnames")
+    deployed = not (instance.status == InstanceStatus.CREATED and not instance.proxy_entries)
+    await db.commit()  # release the DB connection during the HTTP calls
+    lines: list[str] = []
+
+    async def say(line: str) -> None:
+        lines.append(line)
+
+    try:
+        sid = await switchyard.adopt(instance, hostname, say=say)
+    except switchyard.SwitchyardError as exc:
+        code = exc.status_code if exc.status_code in (400, 404, 409) else status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(code, str(exc)) from exc
+    out: dict[str, Any] = {"ok": True, "switchyard_id": sid}
+    if deployed:
+        out = {**out, **await _sync_proxy(instance, say)}
+    audit.record(db, "instance.proxy_adopt", actor=ctx.user, target=instance,
+                 summary=f"Adopted Switchyard host #{sid} for {hostname} on {instance.name}",
+                 details={"hostname": hostname, "switchyard_id": sid, "log": lines[:50]}, request=request)
+    await db.commit()
+    return {**out, "log": lines}
 
 
 @router.get("/{instance_id}/proxy")

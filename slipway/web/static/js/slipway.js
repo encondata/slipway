@@ -43,6 +43,7 @@
  *
  * Host setup:
  *   <section data-host-setup="/api/v1/hosts/<id>/setup">  (follows Slipway setting up a new server)
+ *   <section data-refresh-while="installing">             (reloads every 5 s while Tideline's log agent is installed or removed)
  *   <form data-migrate-form="<check url>">                (Check shows what a migration copies; Migrate sends the unticked items as skip)
  *
  * Analytics:
@@ -747,7 +748,7 @@
     },
     readme(el, data) { el.textContent = (data && data.content) || "This repository has no README."; },
     // GET /instances/{id}/proxy: each hostname's Switchyard host record and its certificate, read live.
-    switchyard_records(el, data) { el.innerHTML = switchyardRecordsHtml(data); },
+    switchyard_records(el, data) { el.innerHTML = switchyardRecordsHtml(data, el.dataset); },
     // GET /environments/{id}/traffic/plan (§10.7): the Traffic card's rows, or (data-mode="list") the Activate
     // dialog's plan list, whose blockers keep the dialog's button disabled. Nothing is changed by reading it.
     traffic_plan(el, data) {
@@ -792,7 +793,8 @@
   };
   const TLS_MODE = { auto: "Automatic (HTTP challenge)", dns: "DNS challenge", internal: "Caddy's local CA", off: "Off" };
 
-  function switchyardRecordsHtml(data) {
+  function switchyardRecordsHtml(data, ds) {
+    ds = ds || {};
     if (!data || !data.configured) {
       return '<div class="card-body"><p class="muted" style="margin: 0">Switchyard is not set up (Settings → Integrations), so these hostnames are not published.</p></div>';
     }
@@ -806,11 +808,19 @@
       const flags = [];
       if (!r.enabled) flags.push('<span class="badge warning">Disabled</span>');
       if (!r.ours) flags.push(`<span class="badge error" title="Slipway changes only hosts it made for this instance">Belongs to ${esc(r.owner)}</span>`);
+      // A host no Slipway owner marked (made by hand in Switchyard) can be taken over for this instance.
+      let adopt = "";
+      if (r.unmarked && r.adopt_problem) adopt = `<div class="subtle">Can't adopt: ${esc(r.adopt_problem)}</div>`;
+      else if (r.unmarked && ds.canAdopt && ds.instance) {
+        const confirmText = `Adopt Switchyard host #${r.switchyard_id} for ${r.hostname}? Slipway marks it as this instance's and from then on sets its upstream and TLS mode on every deploy, starting with a proxy sync now.`;
+        adopt = `<div style="margin-top: 4px"><button class="btn btn-sm" type="button" data-api="POST /api/v1/instances/${esc(ds.instance)}/proxy/adopt" ` +
+          `data-body="${esc(JSON.stringify({ hostname: r.hostname }))}" data-confirm="${esc(confirmText)}" data-then="reload" data-success="Adopted ${esc(r.hostname)}">Adopt</button></div>`;
+      }
       const others = (r.domains || []).filter((d) => d !== r.hostname);
       const record = `<a href="${esc(r.link)}" target="_blank" rel="noopener">Host #${esc(r.switchyard_id)}</a> ${flags.join(" ")}` +
         `<div class="subtle mono">${esc(r.type)} → ${esc((r.upstreams || []).join(", ") || "no upstream")}</div>` +
         (others.length ? `<div class="subtle">Also serves ${others.map((d) => `<span class="mono">${esc(d)}</span>`).join(", ")}</div>` : "") +
-        `<div class="subtle">TLS: ${esc(TLS_MODE[r.tls_mode] || r.tls_mode || "—")}${r.force_https ? " · HTTPS forced" : ""}${r.hsts ? " · HSTS" : ""}</div>`;
+        `<div class="subtle">TLS: ${esc(TLS_MODE[r.tls_mode] || r.tls_mode || "—")}${r.force_https ? " · HTTPS forced" : ""}${r.hsts ? " · HSTS" : ""}</div>` + adopt;
       const c = r.cert || {};
       const st = CERT_STATE[c.state] || [c.state || "Unknown", ""];
       let cert = `<span class="badge ${st[1]}">${esc(st[0])}</span>`;
@@ -3533,6 +3543,8 @@
     $$("[data-deploy-log]").forEach(streamLog);
     $$("[data-update-run]").forEach(watchRun);
     $$("[data-host-setup]").forEach(followSetup);
+    // Tideline's log agent being installed or removed on the host page: reload until it finishes.
+    if ($("[data-refresh-while]")) setTimeout(() => window.location.reload(), 5000);
     $$("[data-update-branches]").forEach(loadUpdateBranches);
     $$("[data-load]").forEach((el) => { if (el.dataset.lazy === undefined) load(el); });
     $$("[data-chart]").forEach(wireChart);

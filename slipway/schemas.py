@@ -224,6 +224,8 @@ class HostOut(Out):
     provider_state: dict[str, Any] = {}
     # Phase 5 (P5 §11): a VM Slipway made: {stage, account: {id, name, provider}}; None for any other host.
     machine: dict[str, Any] | None = None
+    # Tideline's log agent (services/tideline.py): {enabled, status, error, source, ...}; {} when it's off.
+    log_agent: dict[str, Any] = {}
 
     @model_validator(mode="after")
     def _copy_label(self) -> HostOut:
@@ -963,6 +965,12 @@ class RetryIn(BaseModel):
 
 class ConfirmIn(BaseModel):
     confirm: Confirm | None = None
+
+
+class ProxyAdoptIn(BaseModel):
+    """``POST /instances/{id}/proxy/adopt``: the hostname whose Switchyard host to take over."""
+
+    hostname: str = Field(min_length=1, max_length=253)
 
 
 # --------------------------------------------------------------------------- data

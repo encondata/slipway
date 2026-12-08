@@ -98,6 +98,9 @@ class Host(UUIDPrimaryKey, Timestamps, Base):
     # A host a provider makes: {phase: planned | creating | ready | gone, ...} plus the provider's own keys
     # (a droplet's {droplet_name, region, size, image, public_ip, private_ip, built_at}). Empty for ssh hosts.
     provider_state: Mapped[dict[str, Any]] = mapped_column(default=dict, server_default=text("'{}'"))
+    # Tideline's log agent (services/tideline.py): {enabled, status, error, source, folder, digest, installed_at,
+    # checked_at}. Empty when the host doesn't send its logs to Tideline.
+    log_agent: Mapped[dict[str, Any]] = mapped_column(default=dict, server_default=text("'{}'"))
 
     @property
     def is_built(self) -> bool:

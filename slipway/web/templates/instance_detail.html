@@ -28,6 +28,7 @@
       {% endif %}
       <button class="btn" data-api="POST /api/v1/instances/{{ instance.id }}/actions/restart" data-success="Restarted" data-then="reload" {% if held or stale_off %}disabled title="{{ held or stale_off }}"{% endif %}>{{ icon("restart") }} Restart</button>
     {% endif %}
+    {% if logs_url %}<a class="btn" href="{{ logs_url }}" target="_blank" rel="noopener" title="This instance's logs in Tideline">{{ icon("logs") }} Logs</a>{% endif %}
     {% if migrate_hosts %}<button class="btn" type="button" data-open="migrate-dialog" {{ 'disabled' if instance.status == 'deploying' or active_job }}>{{ icon("hosts") }} Migrate</button>
     {% elif can_migrate %}<button class="btn" type="button" disabled title="Add another host first">{{ icon("hosts") }} Migrate</button>
     {% elif migrate_refused and (instance.current_commit_sha or instance.claim_pending) %}<button class="btn" type="button" disabled title="{{ migrate_refused }}">{{ icon("hosts") }} Migrate</button>{% endif %}
@@ -219,7 +220,7 @@
 <section class="card">
   <div class="card-head"><span class="head-icon">{{ icon("globe", "i-lg") }}</span><div><h2>Switchyard</h2><p>Each hostname's record and certificate, read live from Switchyard</p></div>
     <span class="spacer"></span><button class="btn btn-sm" data-reload-target="#switchyard-records">{{ icon("sync", "i-sm") }} Refresh</button></div>
-  <div id="switchyard-records" data-load="/api/v1/instances/{{ instance.id }}/proxy" data-render="switchyard_records">
+  <div id="switchyard-records" data-load="/api/v1/instances/{{ instance.id }}/proxy" data-render="switchyard_records" data-instance="{{ instance.id }}"{% if auth.can(Perm.INSTANCES_WRITE) and not instance.environment_id %} data-can-adopt="1"{% endif %}>
     <div class="card-body"><p class="muted" style="margin: 0">Reading Switchyard…</p></div>
   </div>
 </section>
