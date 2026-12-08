@@ -219,7 +219,7 @@
 <section class="card">
   <div class="card-head"><span class="head-icon">{{ icon("globe", "i-lg") }}</span><div><h2>Switchyard</h2><p>Each hostname's record and certificate, read live from Switchyard</p></div>
     <span class="spacer"></span><button class="btn btn-sm" data-reload-target="#switchyard-records">{{ icon("sync", "i-sm") }} Refresh</button></div>
-  <div id="switchyard-records" data-load="/api/v1/instances/{{ instance.id }}/proxy" data-render="switchyard_records">
+  <div id="switchyard-records" data-load="/api/v1/instances/{{ instance.id }}/proxy" data-render="switchyard_records" data-instance="{{ instance.id }}"{% if auth.can(Perm.INSTANCES_WRITE) and not instance.environment_id %} data-can-adopt="1"{% endif %}>
     <div class="card-body"><p class="muted" style="margin: 0">Reading Switchyard…</p></div>
   </div>
 </section>

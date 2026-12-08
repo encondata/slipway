@@ -965,6 +965,12 @@ class ConfirmIn(BaseModel):
     confirm: Confirm | None = None
 
 
+class ProxyAdoptIn(BaseModel):
+    """``POST /instances/{id}/proxy/adopt``: the hostname whose Switchyard host to take over."""
+
+    hostname: str = Field(min_length=1, max_length=253)
+
+
 # --------------------------------------------------------------------------- data
 
 

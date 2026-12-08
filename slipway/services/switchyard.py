@@ -685,6 +685,65 @@ async def _sync_locked(sy: SwitchyardClient, instance: Instance, targets: list[T
     return entries
 
 
+def adopt_problem(host: dict[str, Any], hostname: str) -> str | None:
+    """Why Slipway can't take over ``host`` for ``hostname``, or None when it can.
+
+    Only a host no Slipway owner has marked, and only one a sync would not reshape: a sync makes the
+    host a proxy serving that one hostname, so a host of another type, or one serving other names too,
+    would lose them.
+    """
+    sid = host.get("id")
+    found = marked_owner(host)
+    if found is not None:
+        return f"Host #{sid} belongs to {found}"
+    others = [d for d in host.get("domains") or [] if d != hostname]
+    if others:
+        return (f"Host #{sid} also serves {', '.join(others)}; Slipway gives each hostname its own host, "
+                "so move those to another host in Switchyard first")
+    if (host.get("type") or "proxy") != "proxy":
+        return f"Host #{sid} is a {host.get('type')} host, not a proxy; Slipway only manages proxy hosts"
+    return None
+
+
+async def adopt(instance: Instance, hostname: str, *, say: Log, client: SwitchyardClient | None = None,
+                config: SwitchyardConfig | None = None) -> int:
+    """Mark the Switchyard host serving ``hostname`` as ``instance``'s, so its syncs manage it from now on.
+
+    Writes only the marker line, at the top of the host's notes (the next sync sets its upstream and TLS
+    mode), and counts that as one of Slipway's own edits. Returns the host's id. Raises SwitchyardError:
+    404 when no host serves ``hostname``, 409 when ``adopt_problem`` names a reason.
+    """
+    if config is None:
+        async with session_scope() as db:
+            config = await load_config(db)
+    if config is None:
+        raise SwitchyardError("Switchyard is not set up (Settings → Integrations)", 400, "not_configured")
+    sy = client or SwitchyardClient(config)
+    try:
+        async with lock:
+            state = await own_edits(await sy.preview())
+            host = next((h for h in await sy.list_hosts() if hostname in (h.get("domains") or [])), None)
+            if host is None:
+                raise SwitchyardError(f"No Switchyard host serves {hostname}", 404, "not_found")
+            owner = Owner.of(instance)
+            if owned_by(host, owner):
+                return int(host["id"])
+            problem = adopt_problem(host, hostname)
+            if problem:
+                raise SwitchyardError(problem, 409, "conflict")
+            notes = host.get("notes") or ""
+            body = {k: v for k, v in host.items() if k not in ("id", "created_at", "updated_at")}
+            body["notes"] = (marker(owner) + ("\n" + notes if notes else "")).strip()
+            await sy.update_host(host["id"], body)
+            state["edits"] += 1
+            await save_edits(state)
+            await say(f"Proxy: adopted Switchyard host #{host['id']} for {hostname}")
+            return int(host["id"])
+    finally:
+        if client is None:
+            await sy.__aexit__(None, None, None)
+
+
 async def sync_and_store(instance: Instance, *, say: Log, remove_all: bool = False) -> list[dict[str, Any]]:
     """``sync``, then save the result on the instance (unless it was removed)."""
     entries = await sync(instance, say=say, remove_all=remove_all)
@@ -795,6 +854,9 @@ async def inspect(instance: Instance, *, config: SwitchyardConfig | None = None,
             "hostname": name, "found": True, "switchyard_id": host.get("id"),
             "link": f"{config.url}/#/hosts/{host.get('id')}",
             "ours": ours, "owner": "" if ours else describe_owner(host),
+            # Only a host no Slipway owner marked can be adopted; adopt_problem says when it still can't be.
+            "unmarked": not ours and marked_owner(host) is None,
+            "adopt_problem": None if ours or marked_owner(host) is not None else adopt_problem(host, name),
             "enabled": bool(host.get("enabled", True)), "type": host.get("type") or "proxy",
             "domains": list(host.get("domains") or []),
             "upstreams": [f"{u.get('scheme') or 'http'}://{u.get('host')}:{u.get('port')}" for u in host.get("upstreams") or []],
