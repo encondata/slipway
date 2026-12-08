@@ -1970,6 +1970,12 @@
     return last.replace(/:[^:]*$/, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
   }
 
+  // "ports, volumes and variables", naming only the kinds the image declares.
+  function applyWhat(ports, volumes, env) {
+    const kinds = [ports && "ports", volumes && "volumes", env && "variables"].filter(Boolean);
+    return kinds.length > 1 ? `${kinds.slice(0, -1).join(", ")} and ${kinds[kinds.length - 1]}` : kinds[0] || "";
+  }
+
   function wireImageLookup(form, box) {
     const input = $('[name="image"]', box);
     const button = $("[data-image-lookup]", box);
@@ -1985,7 +1991,9 @@
         nameField.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
-    const addRows = (repSel, rows) => {
+    // ``field`` finds a row's input for a key: the port and volume rows name theirs data-f="key", the
+    // variable rows data-k and data-v.
+    const addRows = (repSel, rows, field = (k) => `[data-f="${k}"]`) => {
       const rep = $(repSel, form);
       if (!rep || !rows.length) return 0;
       const tpl = $("template", rep);
@@ -1996,7 +2004,7 @@
         rep.insertBefore(tpl.content.cloneNode(true), tpl);
         const row = $$(".repeater-row", rep).pop();
         Object.entries(values).forEach(([k, v]) => {
-          const el = $(`[data-f="${k}"]`, row);
+          const el = $(field(k), row);
           if (el) el.value = v;
         });
       });
@@ -2025,7 +2033,7 @@
           <div><span class="label-text">Exposed ports</span> ${ports.length ? chips(ports) : '<span class="muted">None declared</span>'}</div>
           <div><span class="label-text">Volumes</span> ${volumes.length ? chips(volumes) : '<span class="muted">None declared</span>'}</div>
           ${env.length ? `<div><span class="label-text">Variables it sets</span> ${chips(env.map(([k, v]) => `${k}=${v}`).slice(0, 20))}</div>` : ""}
-          ${ports.length || volumes.length ? '<div><button class="btn btn-sm" type="button" data-image-apply>Use these ports and volumes</button></div>' : ""}
+          ${ports.length || volumes.length || env.length ? `<div><button class="btn btn-sm" type="button" data-image-apply>Use these ${applyWhat(ports.length, volumes.length, env.length)}</button></div>` : ""}
           ${info.source ? `<div class="subtle" style="overflow-wrap: anywhere">Source: ${esc(info.source)}</div>` : ""}
         </div>`;
         const apply = $("[data-image-apply]", out);
@@ -2034,8 +2042,11 @@
             + addRows("#vol-rep", volumes.map((v) => {
               const part = v.replace(/\/+$/, "").split("/").filter(Boolean).pop() || "data";
               return { source: `${slug}-${part}`.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").slice(0, 120), target: v };
-            }));
-          toast(`Added ${n} mapping(s): check the host ports and volume names before deploying`);
+            }))
+            // A variable already in the form keeps the value typed there.
+            + addRows("#env-rep", env.filter(([k]) => !$$("#env-rep [data-k]", form).some((el) => el.value.trim() === k))
+              .map(([k, v]) => ({ k, v })), (k) => `[data-${k}]`);
+          toast(n ? `Added ${n} row(s): check the host ports, volume names and variables before deploying` : "The form already has these");
           apply.disabled = true;
         });
       } catch (err) {
