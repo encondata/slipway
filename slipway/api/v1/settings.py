@@ -1,4 +1,4 @@
-"""Slipway-wide settings kept in the database: the Switchyard connection and the Cloudflare DNS integration."""
+"""Slipway-wide settings kept in the database: the Switchyard connection, the Cloudflare DNS integration and Tideline."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from sqlalchemy import select
 
 from slipway.api.deps import DB, require
 from slipway.core.permissions import Perm
-from slipway.models import AppSetting, Environment, Resource
+from slipway.models import AppSetting, Environment, Host, Resource
 from slipway.schemas import NoNul
-from slipway.services import audit, cloudflare, switchyard
+from slipway.services import audit, cloudflare, switchyard, tideline
 from slipway.services.auth import AuthContext
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -275,5 +275,109 @@ async def test_cloudflare(ctx: Admin, db: DB) -> dict[str, object]:
     try:
         message = await cloudflare.check_connection(config)
     except cloudflare.CloudflareError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    return {"ok": True, "message": message}
+
+
+# ------------------------------------------------------------------------ Tideline (host logs)
+
+
+class TidelineIn(BaseModel):
+    url: Annotated[str, Field(max_length=500), NoNul] = ""
+    # Required the first time, write-only after: empty keeps the stored token.
+    token: Annotated[str, Field(max_length=500), NoNul] = ""
+    clear: bool = False  # remove the integration
+
+
+class TidelineOut(BaseModel):
+    configured: bool
+    url: str = ""
+    has_token: bool = False
+    # The token's first characters, as Tideline's API tokens page lists them.
+    token_prefix: str = ""
+
+
+async def _tideline_row(db: DB) -> AppSetting | None:
+    return await db.scalar(select(AppSetting).where(AppSetting.key == tideline.SETTING_KEY))
+
+
+def tideline_out(row: AppSetting | None) -> TidelineOut:
+    value = (row.value if row else None) or {}
+    return TidelineOut(
+        configured=bool(row and row.secret and value.get("url")), url=value.get("url") or "",
+        has_token=bool(row and row.secret),
+        token_prefix=(row.secret or "")[: tideline.TOKEN_PREFIX_LEN] if row else "",
+    )
+
+
+async def tideline_users(db: DB) -> list[str]:
+    """Hosts that send their logs to Tideline (Slipway keeps their agents up to date)."""
+    rows = (await db.execute(select(Host.name, Host.log_agent).order_by(Host.name))).all()
+    return [name for name, state in rows if (state or {}).get("enabled")]
+
+
+@router.get("/tideline")
+async def get_tideline(ctx: Admin, db: DB) -> TidelineOut:
+    return tideline_out(await _tideline_row(db))
+
+
+@router.put("/tideline")
+async def put_tideline(body: TidelineIn, ctx: Admin, request: Request, db: DB) -> TidelineOut:
+    """Save the URL and the token, after checking them with Tideline. The token is never shown again."""
+    row = await _tideline_row(db)
+    if body.clear:
+        users = await tideline_users(db)
+        if users:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                f"Hosts {', '.join(users)} send their logs to Tideline; turn that off on them first")
+        if row is not None:
+            await db.delete(row)
+        audit.record(db, "settings.tideline", actor=ctx.user, summary="Removed the Tideline integration",
+                     request=request)
+        await db.commit()
+        return tideline_out(None)
+    try:
+        url = tideline.clean_url(body.url)
+        token = tideline.clean_token(body.token) if body.token else None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if token is None and not (row and row.secret):
+        raise HTTPException(422, "Enter the Tideline API token")
+    use = token or (row.secret if row else "") or ""
+    await db.commit()  # release the DB connection during the HTTP call
+    try:
+        await tideline.check_connection(tideline.TidelineConfig(url=url, token=use))
+    except tideline.TidelineError as exc:
+        hint = ""
+        if exc.status_code == 401:
+            hint = " Check the token in Tideline under API tokens: it may be revoked or expired."
+        elif exc.status_code == 403:
+            hint = " The token needs the editor role, to register hosts as sources."
+        raise HTTPException(422, f"{exc}.{hint}") from exc
+    row = await _tideline_row(db)
+    if row is None:
+        row = AppSetting(key=tideline.SETTING_KEY, value={})
+        db.add(row)
+    row.value = {**(row.value or {}), "url": url}
+    changed = [f"URL {url}"]
+    if token:
+        row.secret = token
+        changed.append(f"token {token[: tideline.TOKEN_PREFIX_LEN]}…")
+    audit.record(db, "settings.tideline", actor=ctx.user, request=request,
+                 summary=f"Updated the Tideline integration ({', '.join(changed)})",
+                 details={"url": url, "token_replaced": bool(token)})
+    await db.commit()
+    return tideline_out(row)
+
+
+@router.post("/tideline/test")
+async def test_tideline(ctx: Admin, db: DB) -> dict[str, object]:
+    config = await tideline.load_config(db)
+    if config is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Save the Tideline URL and API token first")
+    await db.commit()
+    try:
+        message = await tideline.check_connection(config)
+    except tideline.TidelineError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
     return {"ok": True, "message": message}

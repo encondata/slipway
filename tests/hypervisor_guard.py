@@ -57,6 +57,7 @@ CLOUDS = (
     ("slipway.services.acme", "a real ACME request"),
     ("slipway.services.cloudflare", "a real Cloudflare request"),
     ("slipway.services.switchyard", "a real Switchyard request"),
+    ("slipway.services.tideline", "a real Tideline request"),
     ("slipway.services.traffic", "a real public check request"),
     ("slipway.services.github", "a real GitHub request"),
     ("slipway.services.registry", "a real container registry request"),

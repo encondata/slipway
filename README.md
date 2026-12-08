@@ -29,6 +29,7 @@ vanilla JS (no Node build) · **asyncssh** · shipped as a **Docker** image.
 | Environments | An app from one branch in one slot or in Blue/Green slots that share a data server, on your SSH hosts: deploys go to the idle slot, Activate moves the names in Switchyard after a smoke test and puts them back if a check fails, Switch back, Discard, Cloudflare DNS records ([docs/environments.md](docs/environments.md)) |
 | DigitalOcean | An environment's slots on droplets Slipway makes, with managed PostgreSQL, a Spaces bucket, a load balancer with Let's Encrypt certificates and a cloud firewall; a confirmed monthly cost, production safeguards, and backups kept on the Slipway server ([docs/digitalocean.md](docs/digitalocean.md)) |
 | VMs | An environment's slots and data server on VMs Slipway makes on Proxmox (Terraform) or standalone ESXi (pyvmomi), with static addresses, resizes at the next deploy, VM snapshots and revert ([docs/machines.md](docs/machines.md)) |
+| Logs | Tideline's log agent installed and kept up to date on the hosts you pick, each host a Tideline source, and a *Logs* link on each instance page |
 | Audit | Sign-ins, failed logins and password checks, user/role/token/host/instance/deploy actions with actor and IP |
 | UI | Light and dark themes from your mockups and asset pack, responsive down to phone width |
 
@@ -223,6 +224,30 @@ deleted, are removed from Switchyard. A hostname is unique across instances.
   Switchyard stay. A hostname another Switchyard host already uses is left alone and reported.
 - A Switchyard problem never fails a deploy: the containers are running, and the problem is in the deploy log
   and on the instance page.
+
+### Host logs in Tideline
+
+[Tideline](https://github.com/encondata/tideline) collects logs. Slipway can put Tideline's log agent on your
+hosts and keep it up to date, so every container's output and the host's syslog end up in Tideline, and each
+instance page links to its own logs.
+
+- **Connect it** under *Settings → Integrations* (needs `settings:write`): the Tideline URL and an API token
+  made in Tideline under *API tokens* with the role **editor**. Saving checks the token with Tideline; it is
+  encrypted at rest and never shown again. The hosts send their logs to the same URL, so they must reach it.
+- **Per host:** *Send logs to Tideline* on the host page (needs `hosts:write`, and a verified connection).
+  Slipway registers the host as a Tideline source named after it (`POST /api/sources/register`), writes the
+  agent's `compose.yaml` and `vector.yaml` (fetched from Tideline's `/agent/`) and a private `.env` with the
+  ingest key over SFTP to `<deploy root>/tideline-agent` (`/mnt/user/appdata/tideline-agent` on Unraid), and
+  runs `docker compose up -d` there. The key is never on a command line or in a log.
+- **Updates:** after each background host check, Slipway compares the agent files Tideline serves (and the URL
+  and source name) with what it installed, and installs again when they differ or the agent's container isn't
+  running. Each install gets a new ingest key; Tideline retires the previous one ten minutes later, so nothing
+  is lost while the agent restarts. *Reinstall* on the host page does it straight away.
+- **Turning it off** stops the agent and removes its folder. The source and the logs already sent stay in
+  Tideline. Removing a host from Slipway leaves its agent running; turn it off first.
+- **Links:** *Logs* on an instance page opens Tideline's search for that host and the instance's compose
+  project, or its container name in Dockerfile and image mode (`slipway-<slug>` either way); *Open logs* on the
+  host page opens the whole host.
 
 ### Apps (slipway.yml)
 

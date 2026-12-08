@@ -43,6 +43,7 @@
  *
  * Host setup:
  *   <section data-host-setup="/api/v1/hosts/<id>/setup">  (follows Slipway setting up a new server)
+ *   <section data-refresh-while="installing">             (reloads every 5 s while Tideline's log agent is installed or removed)
  *   <form data-migrate-form="<check url>">                (Check shows what a migration copies; Migrate sends the unticked items as skip)
  *
  * Analytics:
@@ -3542,6 +3543,8 @@
     $$("[data-deploy-log]").forEach(streamLog);
     $$("[data-update-run]").forEach(watchRun);
     $$("[data-host-setup]").forEach(followSetup);
+    // Tideline's log agent being installed or removed on the host page: reload until it finishes.
+    if ($("[data-refresh-while]")) setTimeout(() => window.location.reload(), 5000);
     $$("[data-update-branches]").forEach(loadUpdateBranches);
     $$("[data-load]").forEach((el) => { if (el.dataset.lazy === undefined) load(el); });
     $$("[data-chart]").forEach(wireChart);

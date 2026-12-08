@@ -28,6 +28,7 @@
       {% endif %}
       <button class="btn" data-api="POST /api/v1/instances/{{ instance.id }}/actions/restart" data-success="Restarted" data-then="reload" {% if held or stale_off %}disabled title="{{ held or stale_off }}"{% endif %}>{{ icon("restart") }} Restart</button>
     {% endif %}
+    {% if logs_url %}<a class="btn" href="{{ logs_url }}" target="_blank" rel="noopener" title="This instance's logs in Tideline">{{ icon("logs") }} Logs</a>{% endif %}
     {% if migrate_hosts %}<button class="btn" type="button" data-open="migrate-dialog" {{ 'disabled' if instance.status == 'deploying' or active_job }}>{{ icon("hosts") }} Migrate</button>
     {% elif can_migrate %}<button class="btn" type="button" disabled title="Add another host first">{{ icon("hosts") }} Migrate</button>
     {% elif migrate_refused and (instance.current_commit_sha or instance.claim_pending) %}<button class="btn" type="button" disabled title="{{ migrate_refused }}">{{ icon("hosts") }} Migrate</button>{% endif %}

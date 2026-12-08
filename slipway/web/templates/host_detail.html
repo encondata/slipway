@@ -150,6 +150,43 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
   </section>
 </div>
 
+{% if tideline_url or agent.enabled or agent.status %}
+<section class="card" id="log-agent"{% if agent.status in ("installing", "removing") %} data-refresh-while="{{ agent.status }}"{% endif %}>
+  <div class="card-head"><span class="head-icon">{{ icon("logs", "i-lg") }}</span>
+    <div><h2>Logs</h2><p>Tideline's log agent sends this host's container output and system log to Tideline{% if agent.enabled %}, as the source <code>{{ agent.source }}</code>{% endif %}. Slipway installs it in <code>{{ agent.folder }}</code> and keeps it up to date.</p></div>
+    <span class="spacer"></span>
+    {% if agent.status == "running" %}<span class="badge success">Sending</span>
+    {% elif agent.status == "installing" %}<span class="badge warning spin">Installing…</span>
+    {% elif agent.status == "removing" %}<span class="badge warning spin">Removing…</span>
+    {% elif agent.status == "failed" %}<span class="badge danger">Failed</span>
+    {% else %}<span class="badge">Off</span>{% endif %}
+  </div>
+  <div class="card-body stack" style="gap: 14px">
+    {% if agent.error %}<div class="callout error">{{ icon("alert") }}<div class="mono">{{ agent.error }}</div></div>{% endif %}
+    {% if agent.enabled and agent.installed_at %}<p class="subtle" style="margin: 0">Installed {{ agent.installed_at|timeago }}{% if agent.checked_at %} · checked {{ agent.checked_at|timeago }}{% endif %}</p>{% endif %}
+    {% if agent.status in ("installing", "removing") %}<p class="subtle" style="margin: 0">This page refreshes until it finishes. The first install pulls the agent's image.</p>{% endif %}
+    <div class="row" style="gap: 8px; flex-wrap: wrap">
+      {% if tideline_url and agent.enabled %}<a class="btn" href="{{ tideline_url }}/?source={{ agent.source|urlencode }}" target="_blank" rel="noopener">{{ icon("external", "i-sm") }} Open logs</a>{% endif %}
+      {% if auth.can(Perm.HOSTS_WRITE) and agent.status not in ("installing", "removing") %}
+        {% if agent.enabled %}
+        <button class="btn" data-api="PUT /api/v1/hosts/{{ host.id }}/log-agent" data-body='{"enabled": true, "reinstall": true}' data-success="Reinstalling the agent" data-then="reload">{{ icon("restart", "i-sm") }} Reinstall</button>
+        <button class="btn btn-danger" data-api="PUT /api/v1/hosts/{{ host.id }}/log-agent" data-body='{"enabled": false}'
+          data-confirm="Stop sending {{ host.name }}'s logs? Slipway stops the agent and removes its folder; the logs already in Tideline stay." data-success="Removing the agent" data-then="reload">Turn off</button>
+        {% elif not tideline_url %}
+        <span class="subtle">Set up Tideline under <a href="/settings/integrations#tideline-card">Settings → Integrations</a> first.</span>
+        {% elif not host.is_pinned %}
+        <span class="subtle">Verify the connection first.</span>
+        {% elif hv.off.check %}
+        <span class="subtle">{{ hv.off.check }}.</span>
+        {% else %}
+        <button class="btn btn-primary" data-api="PUT /api/v1/hosts/{{ host.id }}/log-agent" data-body='{"enabled": true}' data-success="Installing the agent" data-then="reload">{{ icon("logs", "i-sm") }} Send logs to Tideline</button>
+        {% endif %}
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
 {% if env_slots %}
 <section class="card">
   <div class="card-head"><span class="head-icon">{{ icon("environments", "i-lg") }}</span><div><h2>Environments on this host</h2><p>Slots of environments that run here. Each is deployed from its environment's page.</p></div></div>

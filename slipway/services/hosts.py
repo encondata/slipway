@@ -24,7 +24,7 @@ from slipway.core.config import get_settings
 from slipway.db.base import utcnow
 from slipway.db.session import session_scope
 from slipway.models import Environment, Host, HostAuthMethod, HostStatus, Instance, InstanceStatus, Machine, User
-from slipway.services import audit, cloudinit, host_metrics, ssh
+from slipway.services import audit, cloudinit, host_metrics, ssh, tideline
 
 log = logging.getLogger(__name__)
 
@@ -171,6 +171,14 @@ async def poll_once() -> None:
             raise
         except Exception:
             log.exception("Health check failed for host %s", host_id)
+    # Tideline's log agent on the hosts that send their logs (services/tideline.py): updated when Tideline
+    # serves new agent files, started again when its container stopped.
+    try:
+        await tideline.sync_all()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Tideline agent check failed")
 
 
 async def poll_hosts_forever() -> None:

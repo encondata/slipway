@@ -224,6 +224,8 @@ class HostOut(Out):
     provider_state: dict[str, Any] = {}
     # Phase 5 (P5 §11): a VM Slipway made: {stage, account: {id, name, provider}}; None for any other host.
     machine: dict[str, Any] | None = None
+    # Tideline's log agent (services/tideline.py): {enabled, status, error, source, ...}; {} when it's off.
+    log_agent: dict[str, Any] = {}
 
     @model_validator(mode="after")
     def _copy_label(self) -> HostOut:
