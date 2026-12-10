@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import posixpath
+import re
 import uuid
 from typing import Annotated, Any
 
@@ -15,8 +17,9 @@ from slipway.models import Repository
 from slipway.models.repository import DEFAULT_BRANCH_TOO_LONG
 from slipway.schemas import BRANCH_MAX, RepoImportIn, RepoOut, SyncOut
 from slipway.services import audit, deployer, manifest
+from slipway.services.discovery import parse_dotenv
 from slipway.services.auth import AuthContext
-from slipway.services.github import GitHubClient, GitHubError
+from slipway.services.github import GitHubClient, GitHubError, find_env_example
 from slipway.services.repos import GitHubNotLinked, github_token_for, import_repository, sync_repositories
 
 router = APIRouter(prefix="/repositories", tags=["repositories"])
@@ -136,6 +139,55 @@ async def get_manifest(
         return {"found": True, "path": path, "manifest": manifest.parse(text).to_json()}
     except manifest.ManifestError as exc:
         return {"found": True, "path": path, "error": str(exc)}
+
+
+# A value that is a relative folder (``./library``, ``../data``): Compose resolves it from the compose file's
+# folder, which is a fresh release directory on every deploy, so data put there would not survive one.
+_RELATIVE_PATH_RE = re.compile(r"^\.{1,2}(/|$)")
+
+
+@router.get("/{repo_id}/compose-env")
+async def compose_env(
+    repo_id: uuid.UUID, ctx: ManifestReader, db: DB,
+    branch: Annotated[str, Query(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._/-]+$")],
+    compose_file: Annotated[str, Query(max_length=255)] = "docker-compose.yml",
+) -> dict[str, Any]:
+    """The sample .env next to ``compose_file`` on ``branch`` (``example.env``, ``.env.example`` and the like).
+
+    ``{example, has_env, env, relative}``: ``example`` is its path (None without one), ``has_env`` says the
+    folder already has a ``.env`` (Slipway uses it as the defaults), ``env`` its values in file order, and
+    ``relative`` the names whose value is a relative folder, which would not survive a redeploy.
+    """
+    if not (ctx.can(Perm.INSTANCES_WRITE) or ctx.can(Perm.ENVIRONMENTS_WRITE)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Missing permission: {Perm.INSTANCES_WRITE}")
+    repo = await _get(db, repo_id)
+    try:
+        folder = posixpath.dirname(deployer.clean_relative_path(compose_file))
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    token, _ = github_token_for(ctx.user)
+    try:
+        async with GitHubClient(token) as gh:
+            try:
+                names = await gh.list_dir(repo.github_id, folder, branch)
+            except GitHubError as exc:
+                if exc.status_code != 404 or not folder:
+                    raise
+                names = []  # no such folder on this branch: the deploy will say so
+            sample = find_env_example(names)
+            path = posixpath.join(folder, sample) if sample else None
+            text = await gh.get_file(repo.github_id, path, branch) if path else None
+    except GitHubError as exc:
+        raise _gh_error(exc) from exc
+    values: dict[str, str] = {}
+    if text is not None:
+        values, _ = parse_dotenv(text)
+    return {
+        "example": path if text is not None else None,
+        "has_env": ".env" in names,
+        "env": [[k, v] for k, v in values.items()],
+        "relative": [k for k, v in values.items() if _RELATIVE_PATH_RE.match(v)],
+    }
 
 
 @router.get("/{repo_id}/readme")

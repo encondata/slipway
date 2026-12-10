@@ -3,7 +3,9 @@
 {% from "_instance_rows.html" import port_row, volume_row, route_row %}
 {% set editing = instance is not none %}
 {# Where the code comes from: a repository (Dockerfile, compose, app) or a public container image. #}
-{% set image_mode = (instance.build_source == "image") if editing else (image_first|default(false) or not repos) %}
+{# A repository can be added by URL right on this form by anyone who may add repositories. #}
+{% set can_import = not editing and auth.can(Perm.REPOS_SYNC) %}
+{% set image_mode = (instance.build_source == "image") if editing else (image_first|default(false) or (not repos and not can_import)) %}
 {% set paths_locked = paths_locked if paths_locked is defined else locked %}
 {% block title %}{{ "Edit " ~ instance.name if editing else "Create Instance" }}{% endblock %}
 
@@ -62,7 +64,7 @@
       <div class="card-head"><span class="head-icon accent">{{ icon("package", "i-lg") }}</span><div><h2>Source</h2><p>Where the application comes from.</p></div></div>
       <div class="card-body">
         <div class="choice-grid">
-          <label class="choice"><input type="radio" name="source_kind" value="github" data-no-send {{ 'checked' if not image_mode }} {{ 'disabled' if editing or not repos }}>{{ icon("repositories") }}<span><strong>GitHub repository</strong><small>{% if repos or editing %}Build from a repository's Dockerfile, compose file or slipway.yml{% else %}No repositories yet: sync yours{% if auth.can(Perm.REPOS_SYNC) %} or add a public one under <a href="/repositories">Repositories</a>{% endif %}{% endif %}</small></span></label>
+          <label class="choice"><input type="radio" name="source_kind" value="github" data-no-send {{ 'checked' if not image_mode }} {{ 'disabled' if editing or not (repos or can_import) }}>{{ icon("repositories") }}<span><strong>GitHub repository</strong><small>{% if repos or editing or can_import %}Build from a repository's Dockerfile, compose file or slipway.yml{% else %}No repositories yet: ask someone who can sync repositories to add one{% endif %}</small></span></label>
           <label class="choice"><input type="radio" name="source_kind" value="image" data-no-send {{ 'checked' if image_mode }} {{ 'disabled' if editing }}>{{ icon("box") }}<span><strong>Container image</strong><small>Run a published image from Docker Hub, GHCR, lscr.io or Quay</small></span></label>
         </div>
       </div>
@@ -88,12 +90,13 @@
     </section>
 
     <section class="card" data-show-when="source_kind=github">
-      <div class="card-head"><span class="head-icon">{{ icon("repositories", "i-lg") }}</span><div><h2>Repository</h2><p>Choose the GitHub repository and branch to deploy.{% if not editing and auth.can(Perm.REPOS_SYNC) %} A public project that isn't listed can be added under <a href="/repositories?add=1">Repositories</a>.{% endif %}</p></div></div>
+      <div class="card-head"><span class="head-icon">{{ icon("repositories", "i-lg") }}</span><div><h2>Repository</h2><p>Choose the GitHub repository and branch to deploy{% if can_import %}, or paste the URL of any GitHub project{% endif %}.</p></div></div>
       <div class="card-body form-grid" style="grid-template-columns: minmax(0, 2fr) minmax(0, 1fr)">
         <div class="field">
           <label for="repo-select">Repository</label>
           {# On create, data-fill-* resets the build defaults and name when another repository is picked. #}
           <select class="input" id="repo-select" name="repository_id" data-branches="#branch-select" {{ 'disabled' if editing else 'data-fill' }}>
+            {% if not repos and not editing %}<option value="" selected disabled>Add one from its URL below</option>{% endif %}
             {% for r in repos %}
             <option value="{{ r.id }}" data-default="{{ r.default_branch if r.default_branch_usable else '' }}" data-full-name="{{ r.full_name }}"
               {%- if not editing %} data-fill-name="{{ r.name }}-prod" data-fill-compose_file="{{ r.compose_file or 'docker-compose.yml' }}" data-fill-build_source="{{ r.default_source }}"{% endif %}
@@ -109,6 +112,17 @@
             {%- else %}<option value="" selected disabled>Choose a branch</option>{% endif -%}
           </select>
         </div>
+        {% if can_import %}
+        <div class="field" style="grid-column: 1 / -1" data-repo-import data-repo-select="#repo-select">
+          <label for="repo-url">{{ "Or deploy from a GitHub URL" if repos else "GitHub URL" }}</label>
+          <div class="row" style="gap: 8px">
+            <input class="input mono" id="repo-url" style="flex: 1" autocapitalize="off" spellcheck="false" maxlength="300"
+                   placeholder="https://github.com/owner/project" aria-label="GitHub repository URL">
+            <button class="btn" type="button" data-repo-import-btn>{{ icon("plus", "i-sm") }} Use this repository</button>
+          </div>
+          <span class="help">Any public repository, or a private one your linked GitHub account can read. Slipway adds it under Repositories and finds its Dockerfile, compose file (also in a <code>docker/</code> or <code>deploy/</code> folder) or slipway.yml.</span>
+        </div>
+        {% endif %}
       </div>
     </section>
 
@@ -128,7 +142,8 @@
         <div class="field" data-show-when="build_source=compose">
           <label for="cf">Compose file</label>
           <input class="input mono" id="cf" name="compose_file" {{ 'disabled' if paths_locked }} value="{{ instance.compose_file if editing else (selected_repo.compose_file if selected_repo and selected_repo.compose_file else 'docker-compose.yml') }}">
-          <span class="help">Ports and volumes come from the compose file; host ports can be changed under Runtime Configuration. The variables below override the repository's <code>.env</code> (next to the compose file) and are passed literally.</span>
+          <span class="help">A path from the repository's root, such as <code>docker/docker-compose.yml</code>. Ports and volumes come from the compose file; host ports can be changed under Runtime Configuration. The variables below override the repository's <code>.env</code> (next to the compose file) and are passed literally.</span>
+          {% if not editing %}<div data-compose-env data-repo-select="#repo-select" data-branch-select="#branch-select" hidden></div>{% endif %}
         </div>
         <div class="stack" style="gap: 14px" data-show-when="build_source=app" data-app-form
              data-repo-select="#repo-select" data-branch-select="#branch-select"
