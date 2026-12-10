@@ -5,9 +5,8 @@
 {% macro env_row(k="", v="") -%}
 <div class="repeater-row env">
   <input class="input mono" data-k value="{{ k }}" placeholder="KEY" aria-label="Variable name">
-  <input class="input mono" data-v value="{{ v }}" placeholder="value" type="password" autocomplete="off" aria-label="Variable value">
+  <input class="input mono" data-v value="{{ v }}" placeholder="value" autocomplete="off" spellcheck="false" aria-label="Variable value">
   <span class="row" style="gap:2px">
-    <button class="icon-btn" type="button" data-reveal title="Show / hide">{{ icon("search", "i-sm") }}</button>
     <button class="icon-btn" type="button" data-remove-row title="Remove">{{ icon("trash", "i-sm") }}</button>
   </span>
 </div>
