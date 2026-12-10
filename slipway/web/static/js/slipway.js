@@ -355,11 +355,6 @@
       remove.closest(".repeater-row").remove();
       if (rep) rep.dispatchEvent(new Event("input", { bubbles: true }));
     }
-    const reveal = ev.target.closest("[data-reveal]");
-    if (reveal) {
-      const input = reveal.closest(".repeater-row").querySelector("[data-v]");
-      input.type = input.type === "password" ? "text" : "password";
-    }
   });
 
   // ----------------------------------------------------------- dialogs
