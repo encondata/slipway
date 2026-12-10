@@ -38,7 +38,7 @@
     {% if auth.can(Perm.INSTANCES_WRITE) %}<a class="btn" href="/instances/{{ instance.id }}/edit">{{ icon("edit") }} Configure</a>{% endif %}
     {% if auth.can(Perm.DEPLOYMENTS_CREATE) %}
     {# Without deployments:read the deployment page would be a 403, so stay here and say it was queued. #}
-    <button class="btn btn-primary" data-api="POST /api/v1/instances/{{ instance.id }}/deploy" {% if auth.can(Perm.DEPLOYMENTS_READ) %}data-then="redirect:/deployments/{id}"{% else %}data-then="reload" data-success="Deployment queued"{% endif %} {{ 'disabled' if instance.status == 'deploying' or active_job or held }} {% if held %}title="{{ held }}"{% endif %}>{{ icon("rocket") }} Deploy {{ instance.branch }}</button>
+    <button class="btn btn-primary" data-api="POST /api/v1/instances/{{ instance.id }}/deploy" {% if auth.can(Perm.INSTANCES_WRITE) %}data-preflight="/api/v1/instances/{{ instance.id }}/preflight" {% endif %}{% if auth.can(Perm.DEPLOYMENTS_READ) %}data-then="redirect:/deployments/{id}"{% else %}data-then="reload" data-success="Deployment queued"{% endif %} {{ 'disabled' if instance.status == 'deploying' or active_job or held }} {% if held %}title="{{ held }}"{% endif %}>{{ icon("rocket") }} Deploy {{ instance.branch }}</button>
     {% endif %}
     {% endif %}
   </div>
@@ -171,7 +171,7 @@
           {%- set e = entries.get(r.hostname) -%}
           <div class="row" style="gap: 6px; flex-wrap: wrap; margin-bottom: 4px">
             <a class="chip mono" href="{{ 'http' if r.tls_mode == 'off' else 'https' }}://{{ r.hostname }}" target="_blank" rel="noopener">{{ r.hostname }}</a>
-            <span class="subtle mono">→ {{ e.upstream if e and e.upstream else ((r.service ~ ":") if r.service else "") ~ r.container }}</span>
+            <span class="subtle mono">→ {{ e.upstream if e and e.upstream else ([r.service, r.container]|select|join(":") or "its port") }}</span>
             {% if not e %}<span class="badge">Not published yet</span>
             {% elif e.state == "live" %}<span class="badge success">Live</span>
             {% elif e.state == "staged" %}<span class="badge warning" title="{{ e.message }}">Staged in Switchyard</span>

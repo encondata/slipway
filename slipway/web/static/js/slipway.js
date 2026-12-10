@@ -163,6 +163,11 @@
     const [method, url] = btn.dataset.api.split(" ");
     const body = btn.dataset.body ? JSON.parse(btn.dataset.body) : undefined;
     setLoading(btn, true);
+    // data-preflight: check what the deploy will meet first, and ask before going on when it found anything.
+    if (btn.dataset.preflight && !(await preflightAllows(btn.dataset.preflight))) {
+      setLoading(btn, false);
+      return;
+    }
     try {
       const data = await api(method, url, body);
       if (btn.dataset.success) {
@@ -1681,7 +1686,10 @@
       set("env", Object.keys(data.env || {}).length + " variable(s)");
       const overrides = (data.port_overrides || []).map((o) => `${o.service} ${o.host} → ${o.container}`);
       set("ports", app ? (overrides.length ? `From slipway.yml, with ${overrides.join(", ")}` : "From slipway.yml") : compose ? (overrides.length ? `Compose file, with ${overrides.join(", ")}` : "Defined by compose file") : (data.ports || []).map((p) => `${p.host} → ${p.container} (${(p.protocol || "tcp").toUpperCase()})`).join(", ") || "None");
-      const routes = (data.routes || []).map((r) => `${r.hostname} → ${r.service ? r.service + ":" : ""}${r.container || "?"}`);
+      const routes = (data.routes || []).map((r) => {
+        const to = [r.service, r.container].filter(Boolean).join(":");
+        return to ? `${r.hostname} → ${to}` : r.hostname;
+      });
       set("hostnames", app ? ["From slipway.yml", ...routes].join(", ") : routes.join(", ") || "None");
       set("volumes", app ? "Defined by the app" : compose ? "Defined by compose file" : (data.volumes || []).map((v) => `${v.source} → ${v.target}`).join(", ") || "None");
     };
@@ -2190,6 +2198,123 @@
     };
     form.addEventListener("change", check);
     check();
+  }
+
+  // ------------------------------------------------ preflight (services/preflight.py)
+  // POST .../preflight answers {ok, errors, warnings, checks: [{level, area, text}], routes, services, ...}:
+  // what a deploy would meet, found before anything is deployed.
+  const PREFLIGHT_AREAS = { source: "Source", variables: "Variables", ports: "Ports", hostnames: "Hostnames" };
+
+  function preflightHtml(res) {
+    const head = res.errors ? `<span class="badge error">${res.errors} problem${res.errors === 1 ? "" : "s"}</span>`
+      : res.warnings ? `<span class="badge warning">${res.warnings} warning${res.warnings === 1 ? "" : "s"}</span>`
+      : '<span class="badge success">Ready to deploy</span>';
+    const items = res.checks.map((c) => `<li class="pf-${esc(c.level)}"><span class="pf-area">${esc(PREFLIGHT_AREAS[c.area] || c.area)}</span>${esc(c.text)}</li>`).join("");
+    return `<div class="row" style="gap: 8px; justify-content: space-between"><strong>Preflight</strong>${head}</div>
+      <ul class="preflight-list">${items}</ul>`;
+  }
+
+  // The instance page's Deploy: true to go on (nothing found, or the user chose to deploy anyway).
+  async function preflightAllows(url) {
+    let res;
+    try {
+      res = await api("POST", url);
+    } catch (err) {
+      return confirm(`The preflight could not run: ${err.message}\n\nDeploy anyway?`);
+    }
+    const found = res.checks.filter((c) => c.level !== "ok");
+    if (!found.length) return true;
+    const lines = found.map((c) => `${c.level === "error" ? "Problem" : "Warning"}: ${c.text}`).join("\n\n");
+    return confirm(`Before deploying, the preflight found:\n\n${lines}\n\nDeploy anyway?`);
+  }
+
+  // The instance form ([data-preflight] in its Deployment Preview). "Check before deploying" runs it; Deploy runs it
+  // first, and goes on by itself only when it found nothing. Otherwise the findings show here, and Deploy with the
+  // same settings goes ahead (after a confirmation when there are problems). Its services fill the hostname rows'
+  // service suggestions, and each resolved hostname shows its container port in its row.
+  function wirePreflight(box) {
+    const form = box.closest("form");
+    const runBtn = $("[data-preflight-run]", box);
+    const out = $("[data-preflight-out]", box);
+    if (!form || !runBtn || !out) return;
+    let last = null; // {key, res} of the settings last checked
+    let seq = 0;
+    const bodyOf = () => {
+      const body = serialize(form);
+      delete body.deploy;
+      return body;
+    };
+    const fillServices = (services) => {
+      const list = $("#route-services");
+      if (!list || !services) return;
+      const have = new Set($$("option", list).map((o) => o.value));
+      services.filter((name) => !have.has(name)).forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        list.appendChild(opt);
+      });
+    };
+    const showRoutes = (routes) => {
+      const byName = new Map((routes || []).map((r) => [r.hostname, r]));
+      $$("#route-rep .repeater-row", form).forEach((row) => {
+        const host = $('[data-f="hostname"]', row), port = $('[data-f="container"]', row);
+        const r = host && byName.get(host.value.trim().toLowerCase().replace(/\.$/, ""));
+        if (!port) return;
+        port.placeholder = r && r.container && !r.problem ? `${r.container} (found)` : "port (optional)";
+        port.title = r && r.upstream ? `Reaches ${r.upstream}` : "";
+      });
+    };
+    const check = async () => {
+      let body;
+      try { body = bodyOf(); } catch (err) { toast("Invalid input: " + err.message, "error"); return null; }
+      const key = JSON.stringify(body);
+      const mine = ++seq;
+      out.hidden = false;
+      out.innerHTML = '<p class="muted" style="margin: 0">Checking the source, variables, host ports and hostnames...</p>';
+      setLoading(runBtn, true);
+      try {
+        const res = await api("POST", box.dataset.preflight, body);
+        if (mine !== seq) return null;
+        out.innerHTML = preflightHtml(res);
+        fillServices(res.services);
+        showRoutes(res.routes);
+        last = { key, res };
+        return last;
+      } catch (err) {
+        if (mine !== seq) return null;
+        out.innerHTML = `<div class="callout error"><span>${esc(err.message)}</span></div>`;
+        last = { key, res: null, error: err.message };
+        return last;
+      } finally {
+        if (mine === seq) setLoading(runBtn, false);
+      }
+    };
+    runBtn.addEventListener("click", check);
+    // Runs before the document's submit handler (which sends the form) and stops it until the checks allow it.
+    form.addEventListener("submit", async (ev) => {
+      const submit = ev.submitter;
+      if (!submit || submit.name !== "deploy" || submit.value !== "true") return;
+      if (form._preflightPassed) { form._preflightPassed = false; return; }
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      let key;
+      try { key = JSON.stringify(bodyOf()); } catch (err) { return toast("Invalid input: " + err.message, "error"); }
+      const seen = last && last.key === key; // the user has these findings in front of them already
+      const result = seen ? last : await check();
+      if (!result || result.key !== key) return;
+      const res = result.res;
+      const clean = res && !res.errors && !res.warnings;
+      if (!clean && !seen) {
+        out.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        toast(res ? "Review what the preflight found, then Deploy again" : "The preflight could not run: Deploy again to deploy anyway",
+          res && res.errors ? "error" : "warning");
+        return;
+      }
+      if (res && res.errors && !confirm(`The preflight found ${res.errors} problem(s) that may stop this deploy. Deploy anyway?`)) return;
+      form._preflightPassed = true;
+      form.requestSubmit(submit);
+      form._preflightPassed = false; // when the browser's own validation stopped it, the next Deploy checks again
+    });
   }
 
   // ------- conditional fields: data-show-when="field=value" (or value|value; several, space-separated, all hold)
@@ -3704,6 +3829,7 @@
     $$("[data-app-form]").forEach(wireAppForm);
     $$("form[data-account-form]").forEach(wireAccountForm);
     $$("form[data-preview-form]").forEach(wirePreview);
+    $$("[data-preflight]:not(button)").forEach(wirePreflight);
     // Pages with work in progress (a snapshot being checked) reload while they are being looked at, but not
     // while a dialog is open.
     $$("[data-poll-reload]").forEach((el) => {
