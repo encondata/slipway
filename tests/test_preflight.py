@@ -267,3 +267,36 @@ async def test_a_saved_route_with_only_a_service_reaches_its_published_port():
     inst.host = Host(name="h", hostname="10.0.0.9", username="u")
     [target] = switchyard.route_targets(inst)
     assert target.problem is None and target.upstream == "10.0.0.9:8081"
+
+
+async def test_preflight_on_edit_checks_the_repository_picked(admin_client, monkeypatch):
+    """The edit form can point an instance at a fork: its preflight reads the fork, on the fork's default branch."""
+    fork = {**REPO, "id": 78, "full_name": "me/shop", "owner": {"login": "me"}, "default_branch": "trunk",
+            "html_url": "https://github.com/me/shop"}
+    upstream = _github({"Dockerfile": "FROM nginx\n"})
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/me/shop":
+            return httpx.Response(200, json=fork)
+        if path.startswith("/repositories/78/"):
+            seen.append(f"{path} {request.url.params.get('ref')}")
+            return httpx.Response(404, json={"message": "Not Found"})  # the fork has no Dockerfile
+        return upstream(request)
+
+    repo_id, host_id = await _setup(admin_client, monkeypatch, {"Dockerfile": "FROM nginx\n"})
+    monkeypatch.setattr(github, "transport_factory", lambda: httpx.MockTransport(handler))
+    fork_id = (await admin_client.post("/api/v1/repositories/import", json={"url": "https://github.com/me/shop"})).json()["id"]
+    created = await admin_client.post("/api/v1/instances", json={
+        "name": "site", "repository_id": repo_id, "host_id": host_id, "branch": "main", "build_source": "dockerfile",
+        "deploy": False})
+    assert created.status_code == 201, created.text
+    iid = created.json()["id"]
+
+    assert (await admin_client.post(f"/api/v1/instances/{iid}/preflight", json={"repository_id": repo_id})).json()["ok"]
+    seen.clear()
+    out = (await admin_client.post(f"/api/v1/instances/{iid}/preflight", json={"repository_id": fork_id})).json()
+    assert not out["ok"]
+    assert any(c["text"] == "me/shop has no Dockerfile on branch trunk" for c in out["checks"])
+    assert "/repositories/78/contents/Dockerfile trunk" in seen

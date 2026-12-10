@@ -539,6 +539,14 @@ async def preflight_instance(instance_id: uuid.UUID, ctx: Writer, db: DB,
             if host is None:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown host")
             changes["host"] = host
+        if body.repository_id is not None and body.repository_id != instance.repository_id and not instance.is_image:
+            # Another repository (a fork): check its code, on the branch given or, as the update does, its default.
+            repo = await db.get(Repository, body.repository_id)
+            if repo is None:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown repository")
+            changes["repository"] = repo
+            if not data.get("branch"):
+                changes["branch"] = repo.default_branch if repo.default_branch_usable else ""  # "": name the branch
     draft = preflight.Draft.of(instance, **changes)
     token, _ = github_token_for(ctx.user)
     result = await preflight.run(db, draft, token=token)
