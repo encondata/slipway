@@ -1,7 +1,8 @@
 """Hostnames for instances, served by Switchyard (a Caddy reverse proxy with a REST API).
 
 An instance lists the hostnames that should reach it (``Instance.routes``): each names a
-published port (compose service + container port, or the container port in Dockerfile mode).
+published port by its compose service, its container port or both; what a route leaves out is
+found from the ports the instance publishes, when only one fits (``resolve_route``).
 After every successful deploy, and on demand, Slipway makes Switchyard match:
 
 * one Switchyard proxy host per hostname, sending traffic to the Docker host's address
@@ -270,29 +271,66 @@ class Target:
         return f"{self.address}:{self.port}"
 
 
-def route_targets(instance: Instance) -> list[Target]:
-    """Each route of ``instance`` with the host port its container port is published on."""
-    out = []
-    compose = instance.build_source in (BuildSource.COMPOSE, BuildSource.APP)
-    if compose:
-        published = [p for p in instance.published_ports or [] if p.get("protocol", "tcp") == "tcp"]
+def resolve_route(route: dict[str, Any], published: list[dict[str, Any]], *,
+                  by_service: bool) -> tuple[dict[str, Any] | None, str | None]:
+    """The published TCP port ``route`` sends traffic to: (port row, None), or (None, why not).
+
+    A route names a service, a container port or both; what it leaves out is found from the published ports
+    (``{service, container, host}`` rows), as long as only one fits. Without a service (Dockerfile and image
+    instances never have one) any published port may fit. ``by_service`` says the rows carry services
+    (compose and app instances).
+    """
+    service = (route.get("service") or None) if by_service else None
+    container = int(route["container"]) if route.get("container") else None
+    rows = [p for p in published if (p.get("protocol") or "tcp") == "tcp"
+            and (service is None or p.get("service") == service)
+            and (container is None or int(p["container"]) == container)]
+    # The same port published on two addresses (0.0.0.0 and ::) is one choice.
+    fits: dict[tuple[str | None, int], dict[str, Any]] = {}
+    for p in rows:
+        fits.setdefault((p.get("service"), int(p["container"])), p)
+    if len(fits) == 1:
+        return next(iter(fits.values())), None
+    if service and container:
+        what = f"{service} container port {container}"
+    elif service:
+        what = f"{service}"
+    elif container:
+        what = f"container port {container}"
     else:
-        published = [{"service": None, "container": p["container"], "host": p["host"]}
-                     for p in instance.ports or [] if p.get("protocol", "tcp") == "tcp"]
+        what = "this instance"
+    if not fits:
+        return None, (f"{what} publishes no TCP port on the host" if service and not container
+                      else f"{what} is not published on the host" if container
+                      else "this instance publishes no TCP port on the host")
+    choices = ", ".join(sorted(f"{s} {c}" if s else str(c) for s, c in fits))
+    hint = "the container port" if service or not by_service else "the service or the container port"
+    return None, f"{what} publishes more than one TCP port ({choices}): name {hint}"
+
+
+def published_rows(instance: Instance) -> list[dict[str, Any]]:
+    """The ports ``resolve_route`` chooses from: what the last deploy published (compose, app), or the
+    instance's own mappings (Dockerfile, image)."""
+    if instance.build_source in (BuildSource.COMPOSE, BuildSource.APP):
+        return list(instance.published_ports or [])
+    return [{"service": None, "container": p["container"], "host": p["host"], "protocol": p.get("protocol") or "tcp"}
+            for p in instance.ports or []]
+
+
+def route_targets(instance: Instance) -> list[Target]:
+    """Each route of ``instance`` with the host port it reaches."""
+    out = []
+    by_service = instance.build_source in (BuildSource.COMPOSE, BuildSource.APP)
+    published = published_rows(instance)
     routes = list(instance.routes or [])
     if instance.build_source == BuildSource.APP:  # the hostnames slipway.yml gives its services
         mine = {r["hostname"] for r in routes}
         routes += [r for r in (instance.app_state or {}).get("routes") or [] if r.get("hostname") not in mine]
     for r in routes:
         hostname, tls = r["hostname"], r.get("tls_mode") or "auto"
-        want = (r.get("service") or None) if compose else None
-        match = next(
-            (p for p in published if int(p["container"]) == int(r["container"]) and (not compose or p.get("service") == want)),
-            None,
-        )
+        match, problem = resolve_route(r, published, by_service=by_service)
         if match is None:
-            what = f"{want} container port {r['container']}" if compose else f"container port {r['container']}"
-            out.append(Target(hostname, tls, problem=f"{what} is not published on the host"))
+            out.append(Target(hostname, tls, problem=problem))
             continue
         out.append(Target(hostname, tls, instance.host.upstream_address, int(match["host"])))
     return out

@@ -74,6 +74,7 @@ from slipway.services import (
     jobs,
     manifest,
     migrate,
+    preflight,
     registry,
     snapshots,
     ssh,
@@ -188,17 +189,9 @@ def _snapshots_error(exc: snapshots.SnapshotsError) -> HTTPException:
 async def _check_hostnames(db: AsyncSession, routes: list[Any] | None, instance_id: uuid.UUID | None) -> None:
     """Answer 409 when another instance, or a live environment (phase 3 §11), already has one of these
     hostnames."""
-    wanted = {r.hostname for r in routes or []}
-    if not wanted:
-        return
-    others = (await db.execute(select(Instance.name, Instance.routes).where(Instance.id != instance_id))).all()
-    for name, other_routes in others:
-        taken = wanted & {r.get("hostname") for r in other_routes or []}
-        if taken:
-            raise HTTPException(status.HTTP_409_CONFLICT, f"{sorted(taken)[0]} is already a hostname of instance {name}")
-    held = await environments.environment_with_hostname(db, wanted)
-    if held:
-        raise HTTPException(status.HTTP_409_CONFLICT, held)
+    problem = await preflight.hostname_conflict(db, [r.hostname for r in routes or []], instance_id)
+    if problem:
+        raise HTTPException(status.HTTP_409_CONFLICT, problem)
 
 
 async def _check_slug_free(db: AsyncSession, slug: str) -> None:
@@ -475,6 +468,83 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
     if dep is not None:
         deployer.runner.submit(dep.id, data.job_keys(dep, instance))
     return await instance_out(db, instance)  # a new instance's env was just set, so it is readable
+
+
+# ------------------------------------------------------------------ preflight
+
+
+@router.post("/preflight")
+async def preflight_new(body: InstanceCreate, ctx: Writer, db: DB) -> dict[str, Any]:
+    """What deploying a new instance as ``body`` describes would meet (``services.preflight``): its source, the
+    compose file's variables, the host ports it would get and where each hostname would point. Creates nothing.
+    Problems with the request itself (no such host, a name in use) are findings too, so the form can list them
+    with the rest."""
+    image = body.build_source == BuildSource.IMAGE
+    repo = await db.get(Repository, body.repository_id) if body.repository_id is not None and not image else None
+    host = await db.get(Host, body.host_id)
+    if host is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown host")
+    try:
+        slug = deployer.slugify(body.name)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    branch = body.branch or (repo.default_branch if repo is not None and repo.default_branch_usable else None)
+    draft = preflight.Draft(
+        host=host, name=body.name.strip(), slug=slug, build_source=body.build_source, repository=repo,
+        branch=branch, image=body.image if image else None,
+        compose_file=body.compose_file or (repo.compose_file if repo is not None else None) or "docker-compose.yml",
+        dockerfile_path=body.dockerfile_path or "Dockerfile", manifest_file=body.manifest_file or manifest.DEFAULT_FILE,
+        env=body.env or {}, app_settings=body.app_settings or {}, app_services=body.app_services,
+        ports=[p.model_dump() for p in body.ports or []],
+        port_overrides=[o.model_dump() for o in body.port_overrides or []],
+        auto_ports=True if body.auto_ports is None else body.auto_ports,
+        routes=[r.model_dump() for r in body.routes or []], compose_project=f"slipway-{slug}",
+    )
+    token, _ = github_token_for(ctx.user)
+    result = await preflight.run(db, draft, token=token)
+    if await db.scalar(select(Instance).where(Instance.slug == slug)):
+        result.add(preflight.ERROR, "source", f"An instance named '{slug}' already exists")
+    return result.to_json()
+
+
+@router.post("/{instance_id}/preflight")
+async def preflight_instance(instance_id: uuid.UUID, ctx: Writer, db: DB,
+                             body: InstanceUpdate | None = None) -> dict[str, Any]:
+    """``preflight_new`` for a saved instance, with the form's unsaved changes (``body``) if any. Changes
+    nothing: the instance keeps its saved settings."""
+    instance = await _get(db, instance_id)
+    if instance.environment_id is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{instance.name} is deployed from its environment's page")
+    _require_host(instance)
+    changes: dict[str, Any] = {}
+    if body is not None:
+        data = body.model_dump(exclude_unset=True)
+        for key in ("branch", "compose_file", "dockerfile_path", "manifest_file", "app_settings", "auto_ports"):
+            if data.get(key) is not None:
+                changes[key] = data[key]
+        if "app_services" in data:
+            changes["app_services"] = body.app_services
+        if data.get("image") is not None and instance.is_image:
+            changes["image"] = data["image"]
+        if body.env is not None and (body.env or not await env_unreadable(db, instance)):
+            changes["env"] = body.env
+        if body.ports is not None:
+            changes["ports"] = [p.model_dump() for p in body.ports]
+        if body.port_overrides is not None:
+            changes["port_overrides"] = [o.model_dump() for o in body.port_overrides]
+        if body.routes is not None:
+            changes["routes"] = [r.model_dump() for r in body.routes]
+        if body.host_id is not None and body.host_id != instance.host_id:
+            host = await db.get(Host, body.host_id)
+            if host is None:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown host")
+            changes["host"] = host
+    draft = preflight.Draft.of(instance, **changes)
+    token, _ = github_token_for(ctx.user)
+    result = await preflight.run(db, draft, token=token)
+    if "env" not in changes and await env_unreadable(db, instance):
+        result.add(preflight.ERROR, "variables", ENV_UNREADABLE)
+    return result.to_json()
 
 
 @router.get("/{instance_id}")

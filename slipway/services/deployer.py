@@ -2344,14 +2344,17 @@ _host_port_locks: defaultdict[uuid.UUID, asyncio.Lock] = defaultdict(asyncio.Loc
 
 async def _reserved_ports(instance: Instance) -> list[tuple[int, str, str]]:
     """(port, protocol, instance name) for the host ports other deployed instances on the host use."""
+    return await reserved_ports(instance.host_id, instance.id)
+
+
+async def reserved_ports(host_id: uuid.UUID, but: uuid.UUID | None) -> list[tuple[int, str, str]]:
+    """(port, protocol, instance name) for the host ports deployed instances on ``host_id`` other than ``but`` use."""
     async with session_scope() as db:
-        rows = (await db.execute(
-            select(Instance.name, Instance.build_source, Instance.ports, Instance.published_ports).where(
-                Instance.host_id == instance.host_id,
-                Instance.id != instance.id,
-                Instance.status != InstanceStatus.CREATED,
-            )
-        )).all()
+        stmt = select(Instance.name, Instance.build_source, Instance.ports, Instance.published_ports).where(
+            Instance.host_id == host_id, Instance.status != InstanceStatus.CREATED)
+        if but is not None:
+            stmt = stmt.where(Instance.id != but)
+        rows = (await db.execute(stmt)).all()
     out = []
     for name, source, configured, published in rows:
         for p in (configured if source in (BuildSource.DOCKERFILE, BuildSource.IMAGE) else published) or []:

@@ -299,7 +299,7 @@
           </div>
           <datalist id="route-services">{% for s in ((instance.published_ports if editing else [])|map(attribute="service")|reject("none")|unique) %}<option>{{ s }}</option>{% endfor %}</datalist>
           <div><button class="btn btn-sm" type="button" data-add-row="#route-rep">{{ icon("plus", "i-sm") }} Add hostname</button></div>
-          <span class="help">Each hostname gets a proxy host in Switchyard that sends traffic to this host's address on the port the container port is published on, and follows that port if Slipway moves it. For compose, name the service; for a Dockerfile instance leave it empty. Slipway updates Switchyard at the end of every successful deploy{% if editing %}, or now with <strong>Sync proxy</strong> on the instance page{% endif %}.</span>
+          <span class="help">Each hostname gets a proxy host in Switchyard that sends traffic to this host's address on the host port the container ends up on, and follows that port if Slipway moves it. Name the service <em>or</em> the container port: a service that publishes one port needs no port, and an instance with one published port needs neither. <strong>Check before deploying</strong> shows the exact address each hostname will reach. Slipway updates Switchyard at the end of every successful deploy{% if editing %}, or now with <strong>Sync proxy</strong> on the instance page{% endif %}.</span>
         </div>
       </div>
     </section>
@@ -320,6 +320,12 @@
         <dt>{{ icon("database", "i-sm") }} Volumes</dt><dd data-preview="volumes">—</dd>
         <dt>{{ icon("globe", "i-sm") }} Hostnames</dt><dd data-preview="hostnames">—</dd>
       </dl>
+      {# Preflight (services/preflight.py): the source, the variables, the host ports and each hostname's address,
+         checked before anything is deployed. Deploy runs it first; slipway.js wirePreflight. #}
+      <div class="preflight stack" data-preflight="{{ ('/api/v1/instances/' ~ instance.id ~ '/preflight') if editing else '/api/v1/instances/preflight' }}">
+        <button class="btn btn-block" type="button" data-preflight-run>{{ icon("check", "i-sm") }} Check before deploying</button>
+        <div data-preflight-out hidden aria-live="polite"></div>
+      </div>
       {% if editing %}
       <button class="btn btn-primary btn-lg btn-block" type="submit">{{ icon("check") }} Save changes</button>
       {% if can_view %}<a class="btn btn-block" href="/instances/{{ instance.id }}">Cancel</a>{% endif %}

@@ -27,8 +27,8 @@
 <div class="repeater-row route">
   <input class="input mono" data-f="hostname" value="{{ r.hostname if r else '' }}" placeholder="app.example.com" aria-label="Hostname" autocapitalize="off" spellcheck="false">
   <span class="arrow">→</span>
-  <input class="input mono" data-f="service" value="{{ r.service if r and r.service else '' }}" placeholder="service (compose)" aria-label="Compose service" list="route-services">
-  <input class="input" data-f="container" type="number" min="1" max="65535" value="{{ r.container if r else '' }}" placeholder="Container port" aria-label="Container port">
+  <input class="input mono" data-f="service" value="{{ r.service if r and r.service else '' }}" placeholder="service" aria-label="Service (compose)" list="route-services" data-route-service>
+  <input class="input" data-f="container" type="number" min="1" max="65535" value="{{ r.container if r and r.container else '' }}" placeholder="port (optional)" aria-label="Container port (optional)">
   <select class="input" data-f="tls_mode" aria-label="Certificate">
     {% for value, label in [("auto", "Let's Encrypt"), ("dns", "DNS challenge"), ("internal", "Internal CA"), ("off", "No TLS")] %}<option value="{{ value }}" {{ 'selected' if tls == value }}>{{ label }}</option>{% endfor %}
   </select>

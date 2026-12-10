@@ -395,11 +395,13 @@ class PortOverride(BaseModel):
 
 
 class Route(BaseModel):
-    """A hostname the reverse proxy sends to one of the instance's published ports."""
+    """A hostname the reverse proxy sends to one of the instance's published ports: the service's, the
+    container port's, or both. What is left out is found from the published ports (``switchyard.resolve_route``):
+    a service with one port needs no port, and an instance with one port needs neither."""
 
     hostname: Str = Field(min_length=1, max_length=253)
     service: Annotated[str, Field(max_length=128, pattern=r"^$|" + ports.SERVICE_RE.pattern), NoNul] | None = None
-    container: int = Field(ge=1, le=65535)
+    container: int | None = Field(None, ge=1, le=65535)
     tls_mode: Literal["auto", "dns", "internal", "off"] = "auto"
 
     @field_validator("hostname")

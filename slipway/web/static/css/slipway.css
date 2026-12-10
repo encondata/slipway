@@ -561,6 +561,20 @@ textarea.input { height: auto; min-height: 110px; padding: 10px 12px; font-famil
 .callout.success { background: var(--success-soft); border-color: transparent; color: var(--success-text); }
 .callout.primary { background: var(--primary-soft); border-color: transparent; }
 
+/* Preflight findings on the instance form (slipway.js preflightHtml). */
+.preflight { gap: 10px; }
+.preflight-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.preflight-list li {
+  padding: 8px 10px 8px 12px; border-radius: 10px; border-left: 3px solid var(--border);
+  background: var(--surface-muted); overflow-wrap: anywhere;
+}
+.preflight-list li.pf-error { border-left-color: var(--error); background: var(--error-soft); color: var(--error-text); }
+.preflight-list li.pf-warning { border-left-color: var(--warning); background: var(--warning-soft); color: var(--warning-text); }
+.preflight-list li.pf-ok { border-left-color: var(--success); }
+.preflight-list .pf-area {
+  display: block; font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; opacity: .75;
+}
+
 /* --------------------------------------------------------- tabs/sub-nav */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .tabs a {
