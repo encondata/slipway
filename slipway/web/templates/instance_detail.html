@@ -126,7 +126,7 @@
         {% else %}
         <dt>{{ icon("repositories", "i-sm") }} Repository</dt><dd><a href="{{ instance.repository.html_url }}" target="_blank" rel="noopener">{{ instance.repository.full_name }}</a></dd>
         <dt>{{ icon("branch", "i-sm") }} Branch</dt><dd class="mono">{{ instance.branch }}</dd>
-        <dt>{{ icon("commit", "i-sm") }} Running commit</dt><dd class="mono">{{ instance.current_commit_sha[:12] if instance.current_commit_sha else "—" }}</dd>
+        <dt>{{ icon("commit", "i-sm") }} Running commit</dt><dd><span class="mono">{{ instance.current_commit_sha[:12] if instance.current_commit_sha else "—" }}</span>{% if instance.runs_previous_repository %} <span class="subtle">from the repository it deployed before; the next deploy builds {{ instance.repository.full_name }}</span>{% endif %}</dd>
         {% endif %}
         <dt>{{ icon("clock", "i-sm") }} Last deployed</dt><dd>{{ instance.last_deployed_at|timeago }}</dd>
         {% set app = instance.build_source == "app" %}

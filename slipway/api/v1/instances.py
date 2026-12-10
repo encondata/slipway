@@ -569,6 +569,8 @@ async def get_env(instance_id: uuid.UUID, ctx: Writer, db: DB) -> dict[str, str]
 async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Writer, request: Request, db: DB) -> InstanceOut:
     instance = await _get(db, instance_id)
     data = body.model_dump(exclude_unset=True)
+    if data.get("repository_id") in (None, instance.repository_id):
+        data.pop("repository_id", None)  # the edit form sends the repository even when it stays the same
     if instance.environment_id is not None:
         # A member's settings, secrets, data and names belong to its environment (§11): only its name and
         # whether Slipway may pick free ports stay editable here.
@@ -576,6 +578,21 @@ async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Wri
             raise HTTPException(status.HTTP_409_CONFLICT, member_text(instance))
     if data.get("build_source") is not None and (data["build_source"] == BuildSource.IMAGE) != instance.is_image:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, IMAGE_TEXT)
+    if "repository_id" in data and instance.is_image:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, IMAGE_TEXT)
+    switching = "repository_id" in data
+    if switching:
+        new_repo = await db.get(Repository, data["repository_id"])
+        if new_repo is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown repository")
+        if not data.get("branch"):
+            if not new_repo.default_branch_usable:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"Slipway could not store the default branch of {new_repo.full_name} (its name is longer than "
+                    f"{BRANCH_MAX} characters); specify a branch",
+                )
+            data["branch"] = new_repo.default_branch
     if data.get("image") is not None and not instance.is_image:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, IMAGE_TEXT)
     if instance.is_image:
@@ -591,17 +608,20 @@ async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Wri
         if target is not None:
             await _refuse_owned(db, target, "placement")
     if body.deploy_dir is not None and (body.deploy_dir or None) != instance.deploy_dir:
-        if changing:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Change the folder on its own, without the host or build settings")
+        if changing or switching:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "Change the folder on its own, without the host, build settings or repository")
         return await _change_folder(db, instance, body, data, ctx, request)
-    if not changing:
+    if not changing and not switching:
         return await _apply_update(db, instance, body, data, ctx, request)
     # Hold the instance's deploy lock until the commit, so no deployment starts in between.
     try:
         async with deployer.runner.exclusive(_runner_keys(instance)):
             if await _active_deployment(db, instance.id) is not None:
                 raise HTTPException(status.HTTP_409_CONFLICT, IN_PROGRESS)
-            if await _ever_deployed(db, instance) and not (
+            if switching:
+                await _check_repository_switch(db, instance)
+            if changing and await _ever_deployed(db, instance) and not (
                 changing <= CLAIM_EDITABLE_FIELDS and await claim_paths_editable(db, instance)
             ):
                 raise HTTPException(
@@ -613,6 +633,13 @@ async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Wri
             return await _apply_update(db, instance, body, data, ctx, request)
     except deployer.RunnerBusy as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+
+async def _check_repository_switch(db: AsyncSession, instance: Instance) -> None:
+    """Refuse another repository while a failed job holds the data (§8.4): its retry would be of the old one."""
+    held = await data.hold_text(db, instance)
+    if held:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"The repository can't change now. {held}")
 
 
 async def _change_folder(
@@ -667,6 +694,16 @@ async def _apply_update(
         instance.host = host
     if body.deploy_dir is not None:
         instance.deploy_dir = body.deploy_dir or None
+    switched: dict[str, Any] | None = None
+    if data.get("repository_id") is not None and data["repository_id"] != instance.repository_id:
+        # Another repository (a fork, say): the folder, data, variables, ports and routes stay; the next deploy
+        # downloads the new one's code. Earlier deploys are of the old one, so they aren't retried.
+        repo = await db.get(Repository, data["repository_id"])
+        if repo is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown repository")
+        switched = {"from": instance.repository.full_name if instance.repository else None, "to": repo.full_name}
+        instance.repository = repo
+        instance.repository_changed_at = utcnow()
     for field in ("name", "branch", "build_source", "dockerfile_path", "build_context", "compose_file", "manifest_file"):
         if data.get(field) is not None:
             setattr(instance, field, data[field])
@@ -695,7 +732,9 @@ async def _apply_update(
         instance.seed_content = body.seed_content
     if "seed_snapshot_id" in data:
         instance.seed_snapshot_id = body.seed_snapshot_id  # checked by _check_seed_update
-    changed = sorted(k for k in data if k not in ("env", "clear_env"))
+    changed = sorted(k for k in data if k not in ("env", "clear_env", "repository_id"))
+    if switched:
+        changed.insert(0, f"repository ({switched['from']} → {switched['to']})")
     # Stored values that can't be decrypted are kept, since the old key may still recover them, and the
     # deploy guard keeps refusing to run without them. Only re-entered variables (a non-empty env) or
     # clear_env replace them; an empty env, which is what saving the edit form sends, does not.
@@ -709,6 +748,8 @@ async def _apply_update(
     if "seed_snapshot_id" in data:
         seed = await db.get(Snapshot, body.seed_snapshot_id) if body.seed_snapshot_id else None
         details = {**(details or {}), "seed_snapshot": seed.name if seed is not None else None}
+    if switched:
+        details = {**(details or {}), "repository": switched}
     audit.record(
         db, "instance.update", actor=ctx.user, target=instance, details=details,
         summary=f"Updated {instance.name}: {', '.join(changed) or 'no changes'}", request=request,
