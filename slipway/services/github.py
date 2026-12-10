@@ -22,6 +22,18 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+# Folders many projects keep their compose file in (immich-app/immich: docker/docker-compose.yml), looked in
+# when the root has none.
+COMPOSE_DIRS = ("docker", "deploy", "deployment", ".docker", "compose")
+# A sample .env shipped next to a compose file, for people to copy to .env and fill in.
+ENV_EXAMPLE_FILENAMES = (
+    "example.env", ".env.example", ".env.sample", "sample.env", "env.example", ".env.template", ".env.dist",
+)
+
+
+def find_env_example(names: list[str] | tuple[str, ...]) -> str | None:
+    """The sample .env among a folder's file ``names``, or None."""
+    return next((n for n in ENV_EXAMPLE_FILENAMES if n in names), None)
 
 # A repository is addressed by its immutable GitHub id (preferred) or by "owner/name".
 RepoRef = int | str
@@ -207,7 +219,10 @@ class GitHubClient:
         )
 
     async def detect_config(self, repo: RepoRef, ref: str | None = None) -> dict[str, Any]:
-        """Look at the repo root for a Dockerfile / compose file."""
+        """Look at the repo root for a Dockerfile / compose file, and in the usual folders for a compose file.
+
+        ``compose_file`` is the path from the root (``docker/docker-compose.yml``); ``env_example``, when there is
+        one, the sample .env next to it."""
         try:
             entries = await self._get(f"{_repo_path(repo)}/contents/", **({"ref": ref} if ref else {}))
         except GitHubError as exc:
@@ -217,12 +232,41 @@ class GitHubClient:
                 return {"dockerfile": False, "compose_file": None, "files": []}
             raise
         names = [e["name"] for e in entries if e.get("type") == "file"]
-        return {
+        dirs = {e["name"] for e in entries if e.get("type") == "dir"}
+        compose = next((n for n in COMPOSE_FILENAMES if n in names), None)
+        env_example = find_env_example(names) if compose else None
+        if compose is None:
+            # Not at the root: try the usual folders (one request each, only for those the repository has).
+            for folder in (d for d in COMPOSE_DIRS if d in dirs):
+                try:
+                    inner = await self.list_dir(repo, folder, ref)
+                except GitHubError as exc:
+                    log.info("Could not list %s/ of %s: %s", folder, repo, exc)
+                    continue
+                found = next((n for n in COMPOSE_FILENAMES if n in inner), None)
+                if found:
+                    compose = f"{folder}/{found}"
+                    sample = find_env_example(inner)
+                    env_example = f"{folder}/{sample}" if sample else None
+                    break
+        config: dict[str, Any] = {
             "dockerfile": "Dockerfile" in names,
-            "compose_file": next((n for n in COMPOSE_FILENAMES if n in names), None),
+            "compose_file": compose,
             "manifest": "slipway.yml" in names,
             "files": sorted(names)[:50],
         }
+        if env_example:
+            config["env_example"] = env_example
+        return config
+
+    async def list_dir(self, repo: RepoRef, path: str, ref: str | None = None) -> list[str]:
+        """Names of the files (not folders) in the repository folder ``path`` at ``ref``."""
+        entries = await self._get(
+            f"{_repo_path(repo)}/contents/{quote(path.strip('/'), safe='/')}", **({"ref": ref} if ref else {})
+        )
+        if not isinstance(entries, list):  # a file, not a folder
+            return []
+        return [e["name"] for e in entries if e.get("type") == "file"]
 
     async def get_file(self, repo: RepoRef, path: str, ref: str, *, limit: int = 256 * 1024) -> str | None:
         """The text of ``path`` at ``ref`` (None when there is no such file or it is too big)."""

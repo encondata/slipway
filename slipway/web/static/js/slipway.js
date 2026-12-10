@@ -2059,6 +2059,144 @@
     input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); lookup(); } });
   }
 
+  // ------------------------- a repository by URL on the instance form ([data-repo-import], instance_form.html)
+  // POST /repositories/import adds (or refreshes) it; it then joins the repository select as if it had been
+  // synced, and picking it fills the build mode, compose file and name and loads its branches.
+  function repoDefaultSource(cfg) {
+    if (cfg.manifest) return "app";
+    return cfg.compose_file && !cfg.dockerfile ? "compose" : "dockerfile";
+  }
+
+  function wireRepoImport(box) {
+    const form = box.closest("form");
+    const input = $("input", box);
+    const button = $("[data-repo-import-btn]", box);
+    const select = $(box.dataset.repoSelect, form);
+    if (!form || !input || !button || !select) return;
+    const add = async () => {
+      const url = input.value.trim();
+      if (!url) { input.focus(); return; }
+      button.disabled = true;
+      try {
+        const repo = await api("POST", "/api/v1/repositories/import", { url });
+        const cfg = repo.detected_config || {};
+        let opt = $$("option", select).find((o) => o.value === repo.id);
+        if (!opt) {
+          opt = document.createElement("option");
+          select.appendChild(opt);
+        }
+        opt.value = repo.id;
+        opt.disabled = false;
+        opt.dataset.default = repo.default_branch_usable ? repo.default_branch : "";
+        opt.dataset.fullName = repo.full_name;
+        opt.dataset.fillName = `${repo.name}-prod`;
+        opt.dataset.fillCompose_file = cfg.compose_file || "docker-compose.yml";
+        opt.dataset.fillBuild_source = repoDefaultSource(cfg);
+        opt.textContent = repo.full_name + (repo.archived ? " (archived)" : repo.deployable ? "" : " (no Dockerfile detected)");
+        $$("option", select).filter((o) => !o.value).forEach((o) => o.remove()); // the "add one" placeholder
+        select.value = repo.id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        input.value = "";
+        const found = cfg.manifest ? "slipway.yml" : cfg.compose_file ? cfg.compose_file : cfg.dockerfile ? "Dockerfile" : "";
+        toast(found ? `Added ${repo.full_name}: found ${found}` : `Added ${repo.full_name}, but found no Dockerfile, compose file or slipway.yml: set the paths below`,
+          found ? "success" : "warning");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        button.disabled = false;
+      }
+    };
+    button.addEventListener("click", add);
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); add(); } });
+  }
+
+  // ------------- the sample .env next to a compose file ([data-compose-env] under the compose file field)
+  // GET /repositories/{id}/compose-env lists its variables; "Fill variables" adds them to the Environment rows.
+  // A relative folder (./library) would be inside the release directory, which every deploy replaces, so it
+  // becomes a folder under the instance's own folder; a password or secret gets a random value.
+  const randomSecret = (n = 32) => {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const bytes = crypto.getRandomValues(new Uint8Array(n));
+    return Array.from(bytes, (b) => chars[b % chars.length]).join("");
+  };
+
+  function wireComposeEnv(box) {
+    const form = box.closest("form");
+    const repoSelect = $(box.dataset.repoSelect, form);
+    const branchSelect = $(box.dataset.branchSelect, form);
+    const fileInput = $('[name="compose_file"]', form);
+    if (!form || !repoSelect || !branchSelect || !fileInput) return;
+    let shown = "";
+    let seq = 0;
+    const folderOf = () => {
+      const dir = $('[name="deploy_dir"]', form);
+      return ((dir && (dir.value.trim() || dir.placeholder)) || "").replace(/\/+$/, "");
+    };
+    const envValues = () => $$("#env-rep .repeater-row", form).map((r) => [($("[data-k]", r) || {}).value, ($("[data-v]", r) || {}).value]);
+    const fill = (info, button) => {
+      const rep = $("#env-rep", form);
+      const tpl = rep && $("template", rep);
+      if (!tpl) return;
+      const taken = new Set(envValues().map(([k]) => (k || "").trim()).filter(Boolean));
+      const folder = folderOf();
+      let moved = 0, generated = 0;
+      const rows = info.env.filter(([k]) => !taken.has(k)).map(([k, v]) => {
+        if (folder && info.relative.includes(k)) {
+          const rest = v.replace(/^(\.\.?\/)+/, "").replace(/^\.\.?$/, "").replace(/\/+$/, "") || k.toLowerCase();
+          moved += 1;
+          return [k, `${folder}/data/${rest}`];
+        }
+        if (/(PASSWORD|SECRET)$/i.test(k)) {
+          generated += 1;
+          return [k, randomSecret()];
+        }
+        return [k, v];
+      });
+      $$(".repeater-row", rep).filter((r) => $$("input", r).every((i) => !i.value.trim())).forEach((r) => r.remove());
+      rows.forEach(([k, v]) => {
+        rep.insertBefore(tpl.content.cloneNode(true), tpl);
+        const row = $$(".repeater-row", rep).pop();
+        $("[data-k]", row).value = k;
+        $("[data-v]", row).value = v;
+      });
+      rep.dispatchEvent(new Event("input", { bubbles: true }));
+      button.disabled = true;
+      const notes = [moved && `${moved} folder(s) moved under ${folder}/data`, generated && `${generated} password(s) generated`].filter(Boolean);
+      toast(rows.length ? `Added ${rows.length} variable(s)${notes.length ? ` (${notes.join(", ")})` : ""}: check them before deploying` : "The form already has these");
+    };
+    const check = async () => {
+      const source = $('[name="build_source"]:checked', form);
+      const file = fileInput.value.trim();
+      const key = [repoSelect.value, branchSelect.value, file].join("\n");
+      if (!source || source.value !== "compose" || !repoSelect.value || !branchSelect.value || !file) {
+        box.hidden = true;
+        return;
+      }
+      if (key === shown) { box.hidden = !box.innerHTML; return; }
+      shown = key;
+      const mine = ++seq;
+      let info;
+      try {
+        info = await api("GET", `/api/v1/repositories/${repoSelect.value}/compose-env?branch=${encodeURIComponent(branchSelect.value)}&compose_file=${encodeURIComponent(file)}`);
+      } catch (err) {
+        info = null;
+      }
+      if (mine !== seq) return;
+      if (!info || (!info.example && !info.has_env)) { box.innerHTML = ""; box.hidden = true; return; }
+      const chips = info.env.slice(0, 24).map(([k]) => `<span class="chip mono">${esc(k)}</span>`).join(" ");
+      const own = info.has_env ? `<div>The compose file's folder has a <code>.env</code>: Slipway uses it as the defaults, and the variables below override it.</div>` : "";
+      const sample = info.example && info.env.length ? `<div><code>${esc(info.example)}</code> lists ${info.env.length} variable(s) the compose file may need: ${chips}</div>
+        ${info.relative.length ? `<div class="subtle">${info.relative.map(esc).join(", ")} ${info.relative.length === 1 ? "is a relative folder" : "are relative folders"}, which a redeploy would replace: filling puts ${info.relative.length === 1 ? "it" : "them"} under the instance's folder.</div>` : ""}
+        <div><button class="btn btn-sm" type="button" data-compose-env-fill>Fill variables from ${esc(info.example.split("/").pop())}</button></div>` : "";
+      box.innerHTML = `<div class="callout stack" style="gap: 8px; margin-top: 8px">${own}${sample}</div>`;
+      box.hidden = !(own || sample);
+      const button = $("[data-compose-env-fill]", box);
+      if (button) button.addEventListener("click", () => fill(info, button));
+    };
+    form.addEventListener("change", check);
+    check();
+  }
+
   // ------- conditional fields: data-show-when="field=value" (or value|value; several, space-separated, all hold)
   function wireShowWhen(form) {
     const targets = $$("[data-show-when]", form);
@@ -3566,6 +3704,8 @@
     $$("form").forEach(wireVmForms);
     $$("[data-source-form]").forEach(wireSource); // before wireShowWhen: it sets build_source first
     $$("form").forEach(wireShowWhen);
+    $$("[data-repo-import]").forEach(wireRepoImport);
+    $$("[data-compose-env]").forEach(wireComposeEnv);
     $$("[data-app-form]").forEach(wireAppForm);
     $$("form[data-account-form]").forEach(wireAccountForm);
     $$("form[data-preview-form]").forEach(wirePreview);

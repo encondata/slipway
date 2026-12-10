@@ -9,6 +9,15 @@ Slipway can run apps other people publish, two ways:
   your own repositories. Adding the same repository again refreshes it. API: `POST /api/v1/repositories/import`
   with `{"url": "..."}` (needs `repos:sync`). Without any token GitHub allows about 60 requests an hour from one
   address, so on a busy install set a service token.
+
+  Instances → Create Instance takes the same URL under **Repository** (**Use this repository**), adding it and
+  selecting it in one step. A compose file is looked for at the root, then in a `docker/`, `deploy/`,
+  `deployment/`, `.docker/` or `compose/` folder (immich-app/immich keeps `docker/docker-compose.yml`); the
+  compose file path is from the repository's root and Compose runs in its folder. When that folder has a sample
+  `.env` (`example.env`, `.env.example`, `.env.sample` and the like), the form lists its variables and
+  **Fill variables** adds them to the instance's environment: a relative folder such as `./library` becomes
+  `<instance folder>/data/library`, since the release directory is replaced on every deploy, and a variable named
+  `…PASSWORD` or `…SECRET` gets a random value. API: `GET /api/v1/repositories/{id}/compose-env?branch=...&compose_file=...`.
 - **A container image.** Instances → Create Instance → **Container image** (or Repositories → **Run an image**)
   takes `nginx:1.27`, `linuxserver/jellyfin`, `lscr.io/linuxserver/jellyfin:latest`, `ghcr.io/owner/app:v2`,
   `name@sha256:…` or a `hub.docker.com` page. **Look up** reads the image's exposed ports, volumes and default
