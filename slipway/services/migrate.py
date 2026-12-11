@@ -104,6 +104,9 @@ def refusal(instance: Instance, target: Host | None = None) -> str | None:
                 "Migrate moves Dockerfile and compose instances only")
     if instance.host is None:
         return f"{instance.name} has no host to move from"
+    if instance.runs_previous_repository:
+        return (f"{instance.name} now deploys {instance.source_name}, but still runs a commit of the repository it "
+                "deployed before: deploy it, then migrate")
     if not _ssh(instance.host):
         return f"{instance.host.name} is a server a provider made for an environment: Migrate moves from SSH hosts only"
     if target is not None and not _ssh(target):

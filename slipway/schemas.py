@@ -554,6 +554,9 @@ class InstanceCreate(_InstanceFields):
 class InstanceUpdate(_InstanceFields):
     name: Annotated[str, Field(min_length=1, max_length=100), NoNul] | None = None
     host_id: uuid.UUID | None = None
+    # Another repository (a fork, say), even once deployed: the instance keeps its folder, data and settings,
+    # and the next deploy builds the new one. Without ``branch``, its default branch.
+    repository_id: uuid.UUID | None = None
     # Erase the stored variables on purpose, including ones that can no longer be decrypted.
     # (An empty ``env`` never replaces variables that can't be decrypted.)
     clear_env: bool = False

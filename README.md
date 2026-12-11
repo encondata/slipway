@@ -374,6 +374,15 @@ An instance's host and build settings (host, Dockerfile or compose, Dockerfile p
 file) can only change before its first deployment; after that, destroy it and create a new one. Deleting an
 instance, or changing these settings, is refused while a deployment is queued or running.
 
+The repository can change at any time, such as to move an instance from a project's upstream repository to
+your fork: Edit → **Repository** lists the synced repositories and takes a GitHub URL (**Use this
+repository**). The instance keeps its folder, volumes, variables, ports and hostnames, and its paths
+(compose file, Dockerfile) stay as they are, so the new repository must keep them in the same places. It runs
+its current commit until the next deploy, which builds the new repository (without a branch given, its default
+branch). Deployments from before the change can't be retried, and Migrate waits for that next deploy. It is
+refused while a deployment is queued or running, while a failed job holds the data, and for an environment's
+slots. API: `PATCH /api/v1/instances/{id}` with `{"repository_id": "...", "branch": "..."}`.
+
 Dockerfile path, build context and compose file must be relative paths inside the repository that don't
 start with `-`. Before uploading, Slipway checks the source archive and refuses the deployment if the build
 context, the Dockerfile, the compose file or any directory on the way to them is a symbolic or hard link

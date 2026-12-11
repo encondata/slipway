@@ -100,6 +100,9 @@ class Instance(UUIDPrimaryKey, Timestamps, Base):
     slug: Mapped[str] = mapped_column(String(63), unique=True)
     # None for an instance of a container image (BuildSource.IMAGE, ck_instances_source).
     repository_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id", ondelete="RESTRICT"))
+    # When the instance was last pointed at another repository (a fork, say), keeping its folder, data and
+    # settings. A deploy from before then is of the other repository: it isn't retried (see runs_previous_repository).
+    repository_changed_at: Mapped[datetime | None]
     # None only for a managed environment's data owner (ck_instances_host).
     host_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("hosts.id", ondelete="RESTRICT"))
     # The branch deployed; for an image instance, the image's tag (or "digest" for a pinned one).
@@ -204,6 +207,13 @@ class Instance(UUIDPrimaryKey, Timestamps, Base):
         if self.repository is not None:
             return self.repository.full_name
         return self.image or ""
+
+    @property
+    def runs_previous_repository(self) -> bool:
+        """The running release is of the repository the instance deployed before ``repository_changed_at``."""
+        changed = self.repository_changed_at
+        return (changed is not None and self.current_commit_sha is not None
+                and (self.last_deployed_at is None or self.last_deployed_at < changed))
 
     @property
     def is_image(self) -> bool:

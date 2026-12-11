@@ -1692,6 +1692,11 @@ async def retry_refusal(db: AsyncSession, instance: Instance, dep: Deployment) -
     if kind == DeploymentKind.MIGRATE:
         # Its checks (the new host, its folder) are the Migrate dialog's: a retry would skip them.
         return MIGRATE_AGAIN
+    changed = instance.repository_changed_at
+    if kind == DeploymentKind.DEPLOY and changed is not None and dep.created_at is not None and dep.created_at < changed:
+        # A deploy from before the instance was pointed at another repository: its retry would be of the old one.
+        repo = instance.repository.full_name if instance.repository is not None else "another repository"
+        return f"{instance.name} deploys {repo} since this deployment; deploy it instead"
     if kind in (DeploymentKind.DEPLOY, DeploymentKind.SNAPSHOT, DeploymentKind.ADMIN, DeploymentKind.CONTENT):
         # Deploy is off while the data is held (§8.4); the retry the hold text means is the held job's own.
         held = await hold_text(db, instance)

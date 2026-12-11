@@ -2113,6 +2113,21 @@
     input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); add(); } });
   }
 
+  // ------------- another repository on the edit form ([data-repo-switch], instance_form.html): says what changes
+  function wireRepoSwitch(sel) {
+    const field = sel.closest(".field");
+    const note = field && $("[data-repo-switch-note]", field);
+    const help = field && $("[data-repo-switch-help]", field);
+    if (!note) return;
+    const update = () => {
+      const moved = sel.value !== sel.dataset.original;
+      note.hidden = !moved;
+      if (help) help.hidden = moved;
+    };
+    sel.addEventListener("change", update);
+    update();
+  }
+
   // ------------- the sample .env next to a compose file ([data-compose-env] under the compose file field)
   // GET /repositories/{id}/compose-env lists its variables; "Fill variables" adds them to the Environment rows.
   // A relative folder (./library) would be inside the release directory, which every deploy replaces, so it
@@ -3825,6 +3840,7 @@
     $$("[data-source-form]").forEach(wireSource); // before wireShowWhen: it sets build_source first
     $$("form").forEach(wireShowWhen);
     $$("[data-repo-import]").forEach(wireRepoImport);
+    $$("select[data-repo-switch]").forEach(wireRepoSwitch);
     $$("[data-compose-env]").forEach(wireComposeEnv);
     $$("[data-app-form]").forEach(wireAppForm);
     $$("form[data-account-form]").forEach(wireAccountForm);

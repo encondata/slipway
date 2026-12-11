@@ -1056,8 +1056,14 @@ async def edit_instance(request: Request, db: DB, ctx: PageAuth, instance_id: uu
     if instance is None:
         return await not_found_page(request, db, ctx)
     context = await _form_context(db, keep=instance.host_id)
-    # The repository is fixed once an instance exists, and may since have been archived. An image has none.
-    context["repos"] = [instance.repository] if instance.repository is not None else []
+    # A standalone instance can be pointed at another repository (a fork, say), keeping its folder, data and
+    # settings; an environment's slots deploy the environment's. Its own may since have been archived. An image
+    # has none.
+    switch_repo = instance.repository is not None and instance.environment_id is None
+    if not switch_repo:
+        context["repos"] = [instance.repository] if instance.repository is not None else []
+    elif instance.repository not in context["repos"]:
+        context["repos"] = sorted([*context["repos"], instance.repository], key=lambda r: r.full_name)
     # Same rule as PATCH /api/v1/instances/{id}: placement and build settings freeze once anything ran on the host.
     started = await db.scalar(
         select(Deployment.id).where(Deployment.instance_id == instance.id, Deployment.started_at.is_not(None)).limit(1)
@@ -1071,7 +1077,7 @@ async def edit_instance(request: Request, db: DB, ctx: PageAuth, instance_id: uu
     return await render(
         request, db, "instance_form.html", ctx, instance=instance, env=instance.env or {},
         env_unreadable=await env_unreadable(db, instance), selected_repo=instance.repository, locked=locked,
-        paths_locked=paths_locked, folder=_folder(instance),
+        paths_locked=paths_locked, folder=_folder(instance), switch_repo=switch_repo,
         seed_snapshots=await _seed_snapshots(db, ctx, instance.seed_snapshot_id), **context,
     )
 

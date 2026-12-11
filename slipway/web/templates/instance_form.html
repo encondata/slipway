@@ -4,7 +4,9 @@
 {% set editing = instance is not none %}
 {# Where the code comes from: a repository (Dockerfile, compose, app) or a public container image. #}
 {# A repository can be added by URL right on this form by anyone who may add repositories. #}
-{% set can_import = not editing and auth.can(Perm.REPOS_SYNC) %}
+{# On edit, a standalone instance can be pointed at another repository (a fork, say), keeping its data and settings. #}
+{% set switch_repo = editing and switch_repo|default(false) %}
+{% set can_import = (not editing or switch_repo) and auth.can(Perm.REPOS_SYNC) %}
 {% set image_mode = (instance.build_source == "image") if editing else (image_first|default(false) or (not repos and not can_import)) %}
 {% set paths_locked = paths_locked if paths_locked is defined else locked %}
 {% block title %}{{ "Edit " ~ instance.name if editing else "Create Instance" }}{% endblock %}
@@ -94,7 +96,7 @@
         <div class="field">
           <label for="repo-select">Repository</label>
           {# On create, data-fill-* resets the build defaults and name when another repository is picked. #}
-          <select class="input" id="repo-select" name="repository_id" data-branches="#branch-select" {{ 'disabled' if editing else 'data-fill' }}>
+          <select class="input" id="repo-select" name="repository_id" data-branches="#branch-select" {% if switch_repo %}data-repo-switch data-original="{{ instance.repository_id }}"{% elif editing %}disabled{% else %}data-fill{% endif %}>
             {% if not repos and not editing %}<option value="" selected disabled>Add one from its URL below</option>{% endif %}
             {% for r in repos %}
             <option value="{{ r.id }}" data-default="{{ r.default_branch if r.default_branch_usable else '' }}" data-full-name="{{ r.full_name }}"
@@ -102,6 +104,8 @@
               {{ 'selected' if selected_repo and r.id == selected_repo.id }}>{{ r.full_name }}{% if r.archived %} (archived){% elif not r.deployable %} (no Dockerfile detected){% endif %}</option>
             {% endfor %}
           </select>
+          {% if switch_repo %}<span class="help" data-repo-switch-help>To run your own fork, pick it or add it by URL below. The folder, data, variables, ports and hostnames stay as they are.</span>
+          <span class="help" data-repo-switch-note hidden><strong>The next deploy builds this repository.</strong> {{ instance.name }} keeps running its current commit until then, and earlier deployments can no longer be retried.</span>{% endif %}
         </div>
         <div class="field">
           <label for="branch-select">Branch</label>
@@ -113,7 +117,7 @@
         </div>
         {% if can_import %}
         <div class="field" style="grid-column: 1 / -1" data-repo-import data-repo-select="#repo-select">
-          <label for="repo-url">{{ "Or deploy from a GitHub URL" if repos else "GitHub URL" }}</label>
+          <label for="repo-url">{{ "Or use a GitHub URL" if editing else ("Or deploy from a GitHub URL" if repos else "GitHub URL") }}</label>
           <div class="row" style="gap: 8px">
             <input class="input mono" id="repo-url" style="flex: 1" autocapitalize="off" spellcheck="false" maxlength="300"
                    placeholder="https://github.com/owner/project" aria-label="GitHub repository URL">
