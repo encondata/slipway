@@ -15,7 +15,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -35,7 +35,7 @@ from slipway.models import (
     ProviderAccount,
 )
 from slipway.schemas import HostCreate, HostOut, HostSetupIn, HostSetupOut, HostUpdate, host_out
-from slipway.services import audit, data, deployer, hosts, ports, provisioning, ssh, tideline
+from slipway.services import audit, data, deployer, hosts, ports, provisioning, shares, ssh, tideline
 from slipway.services.auth import AuthContext
 from slipway.services.hosts import check_host
 
@@ -508,8 +508,8 @@ def _recorded_ports(inst: Instance) -> list[dict[str, Any]]:
     return out
 
 
-def _owner_of(pub: ports.Published, instances: list[Instance]) -> Instance | None:
-    """The instance a running container belongs to: by its label, its compose project, or its claimed name."""
+def _owner_of(pub: ports.Published | shares.Container, instances: list[Instance]) -> Instance | None:
+    """The instance a container belongs to: by its label, its compose project, or its claimed name."""
     for inst in instances:
         if pub.label and pub.label == str(inst.id):
             return inst
@@ -611,3 +611,196 @@ async def list_ports(host_id: uuid.UUID, ctx: Reader, db: DB) -> dict[str, Any]:
         warning += ". Showing the ports Slipway keeps for its instances."
     rows = [_port_view(r, ctx) for r in _port_rows(instances, sockets, published)]
     return {"live": sockets is not None, "warning": warning, "ports": rows}
+
+
+# ------------------------------------------------------------------ network shares
+# NFS and SMB shares the host's containers mount, as Docker volumes (services/shares.py). Read live from the host;
+# Slipway keeps no record of them.
+
+
+class ShareIn(BaseModel):
+    kind: str
+    source: str = Field(max_length=500)  # nas:/srv/media, //nas/media, \\nas\media, smb://nas/media
+    name: str = Field("", max_length=64)  # the volume's name; from the share's path when empty
+    version: str = ""
+    read_only: bool = False
+    username: str = Field("", max_length=104)
+    password: str = Field("", max_length=256, repr=False)
+    domain: str = Field("", max_length=104)
+    uid: int | None = None
+    gid: int | None = None
+    extra_options: str = Field("", max_length=300)
+
+
+async def _share_target(db: DB, host: Host) -> ssh.SSHTarget:
+    """Where to read or change the host's shares; 409 when Slipway can't sign in to it yet. Releases the DB
+    connection for the SSH work that follows."""
+    if not ssh.host_is_built(host):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{host.name} isn't built yet")
+    if not host.is_pinned:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Verify the connection to {host.name} first")
+    target = ssh.SSHTarget.from_host(host)
+    await db.commit()
+    return target
+
+
+def _ssh_failed(host: Host, exc: ssh.SSHError, *secrets: str) -> HTTPException:
+    said = shares.mask(str(exc), *secrets)
+    if isinstance(exc, ssh.CommandFailed):
+        return HTTPException(status.HTTP_502_BAD_GATEWAY, f"Docker on {host.name} refused: {said}")
+    return HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not reach {host.name}: {said}")
+
+
+async def _list_shares(remote: ssh.RemoteSession) -> tuple[list[dict[str, Any]], list[shares.Container]]:
+    _, output = await remote.run(shares.LIST_COMMAND, check=False, timeout=60)
+    return shares.parse_list(output)
+
+
+def _share_view(share: dict[str, Any], containers: list[shares.Container], instances: list[Instance],
+                ctx: AuthContext) -> dict[str, Any]:
+    """A share as the API returns it, with the containers that mount it. Without instances:read, which
+    containers (and instances) is left out: only how many."""
+    users = [c for c in containers if share["name"] in c.mounts]
+    see = ctx.can(Perm.INSTANCES_READ)
+    used_by = []
+    for c in users:
+        inst = _owner_of(c, instances) if see else None
+        used_by.append({"container": c.name if see else None, "state": c.state,
+                        "instance": {"id": str(inst.id), "name": inst.name} if inst is not None else None})
+    return {**share, "used_by": used_by, "in_use": len(users), "snippet": shares.usage_snippet(share["name"])}
+
+
+async def _find_share(remote: ssh.RemoteSession, host: Host, name: str) -> tuple[dict[str, Any], list[str]]:
+    """The share ``name`` on the host and the containers that mount it; 404 for any other volume."""
+    found, containers = await _list_shares(remote)
+    share = next((s for s in found if s["name"] == name), None)
+    if share is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{host.name} has no NFS or SMB share named {name}")
+    return share, [c.name for c in containers if name in c.mounts]
+
+
+@router.get("/{host_id}/shares")
+async def list_shares(host_id: uuid.UUID, ctx: Reader, db: DB) -> dict[str, Any]:
+    """The NFS and SMB shares on the host, read live: every local Docker volume that mounts one, Slipway's
+    (``managed``) and ones made by hand, with the containers that use each. Passwords are masked."""
+    host = await _get(db, host_id)
+    instances = list((await db.scalars(select(Instance).where(Instance.host_id == host.id))).all())
+    client = host.client_address
+    if not ssh.host_is_built(host):
+        return {"live": False, "warning": "The host isn't built yet", "shares": [], "client": client}
+    if not host.is_pinned:
+        return {"live": False, "warning": "Verify the connection to list the shares on the host", "shares": [],
+                "client": client}
+    target = await _share_target(db, host)
+    try:
+        async with open_session(target) as remote:
+            found, containers = await _list_shares(remote)
+    except shares.ShareError as exc:
+        return {"live": False, "warning": str(exc), "shares": [], "client": client}
+    except ssh.SSHError as exc:
+        return {"live": False, "warning": f"Could not read the host: {shares.mask(str(exc))}", "shares": [],
+                "client": client}
+    return {"live": True, "warning": None, "client": client,
+            "shares": [_share_view(s, containers, instances, ctx) for s in found]}
+
+
+@router.post("/{host_id}/shares", status_code=201)
+async def add_share(host_id: uuid.UUID, body: ShareIn, ctx: Writer, request: Request, db: DB) -> dict[str, Any]:
+    """Add an NFS or SMB share as a Docker volume, then mount it in a throwaway container to prove it works. A
+    share that doesn't mount is removed again: 400 with the reason. The password goes over stdin and is kept by
+    Docker on the host only."""
+    host = await _get(db, host_id)
+    _not_while_setting_up(host)
+    await _refuse_owned(db, host, "check")
+    try:
+        spec = shares.build(body.model_dump())
+    except shares.ShareError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    target = await _share_target(db, host)
+    secret = (spec.password,)
+    failure: str | None = None
+    try:
+        async with open_session(target) as remote:
+            _, taken = await remote.run(shares.exists_command(spec.name), check=False, timeout=30)
+            if taken.strip().endswith("taken"):
+                raise HTTPException(status.HTTP_409_CONFLICT,
+                                    f"{host.name} already has a volume named {spec.name}: pick another name")
+            await remote.run(shares.create_command(spec), input=spec.options(), timeout=60)
+            try:
+                code, output = await remote.run(shares.test_command(spec.name), check=False,
+                                                timeout=shares.TEST_TIMEOUT)
+            except ssh.SSHError:
+                code, output = -1, "timed out"
+            if code != 0:
+                failure = shares.explain_failure(spec.kind, output, client=host.client_address, secrets=secret)
+                await remote.run(shares.remove_command(spec.name), check=False, timeout=60)
+    except ssh.SSHError as exc:
+        raise _ssh_failed(host, exc, *secret) from exc
+    if failure:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{failure}. Nothing was added.")
+    result = shares.parse_test(output)
+    audit.record(db, "host.share_add", actor=ctx.user, target=host, request=request,
+                 summary=f"Added the {spec.kind.upper()} share {spec.source} to {host.name} as the volume {spec.name}",
+                 details={"name": spec.name, "kind": spec.kind, "source": spec.source, "read_only": spec.read_only,
+                          "username": spec.username or None})
+    await db.commit()
+    return {"name": spec.name, "kind": spec.kind, "source": spec.source, "test": result.as_dict(),
+            "message": f"Added {result.summary(spec.name)}", "snippet": shares.usage_snippet(spec.name)}
+
+
+def _share_name(name: str) -> str:
+    if not shares.NAME_RE.match(name):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such share")
+    return name
+
+
+@router.post("/{host_id}/shares/{name}/test")
+async def test_share(host_id: uuid.UUID, name: str, ctx: Writer, db: DB) -> dict[str, Any]:
+    """Mount the share, read-only, in a throwaway container: its size and free space, or 400 with why not."""
+    host = await _get(db, host_id)
+    _not_while_setting_up(host)
+    name = _share_name(name)
+    target = await _share_target(db, host)
+    try:
+        async with open_session(target) as remote:
+            share, _ = await _find_share(remote, host, name)
+            try:
+                code, output = await remote.run(shares.test_command(name), check=False, timeout=shares.TEST_TIMEOUT)
+            except ssh.SSHError:
+                code, output = -1, "timed out"
+    except ssh.SSHError as exc:
+        raise _ssh_failed(host, exc) from exc
+    if code != 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            shares.explain_failure(share["kind"], output, client=host.client_address))
+    result = shares.parse_test(output)
+    return {"name": name, "test": result.as_dict(), "message": result.summary(name)}
+
+
+@router.delete("/{host_id}/shares/{name}", status_code=204)
+async def remove_share(host_id: uuid.UUID, name: str, ctx: Writer, request: Request, db: DB) -> None:
+    """Remove a share's volume from the host. The files on the server stay. 409 while a container (running or
+    stopped) uses it; a volume that isn't an NFS or SMB share is never removed here (404)."""
+    host = await _get(db, host_id)
+    _not_while_setting_up(host)
+    await _refuse_owned(db, host, "check")
+    name = _share_name(name)
+    target = await _share_target(db, host)
+    try:
+        async with open_session(target) as remote:
+            share, users = await _find_share(remote, host, name)
+            if users:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    f"{name} is used by {', '.join(users)}. Remove those containers (a stopped one still holds it) "
+                    "or change them to stop using it first",
+                )
+            code, output = await remote.run(shares.remove_command(name), check=False, timeout=60)
+    except ssh.SSHError as exc:
+        raise _ssh_failed(host, exc) from exc
+    if code != 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Docker didn't remove {name}: {shares.mask(output.strip())}")
+    audit.record(db, "host.share_remove", actor=ctx.user, target=host, request=request,
+                 summary=f"Removed the share {share['source']} (volume {name}) from {host.name}; its files stay on the server",
+                 details={"name": name, "kind": share["kind"], "source": share["source"]})
+    await db.commit()
