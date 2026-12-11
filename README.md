@@ -424,6 +424,7 @@ Interactive API docs: `/api/docs`.
 | `repos:read`, `hosts:read`, `instances:read`, `deployments:read`, `analytics:read`, `logs:read` | ✓ | ✓ | ✓ | ✓ |
 | `repos:sync`, `deployments:create`, `instances:operate` (start/stop/restart) | ✓ | ✓ | ✓ | |
 | `hosts:write`, `instances:write`, `audit:read`, `users:read`, `roles:read` | ✓ | ✓ | | |
+| `instances:shell` (a shell in an instance's running containers, from its page) | ✓ | ✓ | | |
 | `users:write`, `roles:write`, `settings:write` | ✓ | | | |
 | `data:read` (backups and snapshots: names, sizes, dates) | ✓ | ✓ | ✓ | ✓ |
 | `data:backup` (back up now, take snapshots), `data:restore` (restore same-key backups, roll back) | ✓ | ✓ | ✓ | |
@@ -440,6 +441,12 @@ See [docs/environments.md](docs/environments.md#permissions) for what the enviro
 container mounts, which effectively means root on those hosts. Pinning a host key on first contact
 needs `hosts:write`; later health checks only need `hosts:read`. Through Slipway, environment variable values
 are only readable with `instances:write`.
+
+`instances:shell` is privileged too. *Shell* on an instance page (or on a running container's row) opens a
+terminal in the browser on one of that instance's running containers: Slipway runs `docker exec -it` over SSH
+on the host, as the container's user, which is often root and sees the container's secrets and data. Only the
+instance's own running containers can be chosen. Each shell opened is recorded in the audit log
+(`instance.shell`), and a shell closes after 30 minutes without input.
 
 `data:*` does not include `snapshots:*`. `snapshots:upload` is privileged because a snapshot's database runs as
 SQL inside the app it seeds; `snapshots:download` because a snapshot holds a whole database and its identity

@@ -1049,6 +1049,16 @@ def _folder(instance: Instance) -> str:
         return ""
 
 
+@router.get("/instances/{instance_id}/shell")
+async def instance_shell(request: Request, db: DB, ctx: PageAuth, instance_id: uuid.UUID, container: str = "") -> HTMLResponse:
+    """A terminal on one of the instance's running containers (api/v1/shell.py). ``container`` picks one."""
+    need(ctx, Perm.INSTANCES_READ, Perm.INSTANCES_SHELL)
+    instance = await db.get(Instance, instance_id)
+    if instance is None:
+        return await not_found_page(request, db, ctx)
+    return await render(request, db, "instance_shell.html", ctx, instance=instance, container=container[:255])
+
+
 @router.get("/instances/{instance_id}/edit")
 async def edit_instance(request: Request, db: DB, ctx: PageAuth, instance_id: uuid.UUID) -> HTMLResponse:
     need(ctx, Perm.INSTANCES_WRITE)

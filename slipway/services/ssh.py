@@ -393,6 +393,21 @@ class RemoteSession:
             raise CommandFailed(command, status, output)
         return status, output
 
+    async def open_terminal(self, command: str, *, cols: int, rows: int) -> asyncssh.SSHClientProcess[bytes]:
+        """Start ``command`` (with ``/bin/sh``, as ``run`` does) on a pseudo-terminal of ``cols`` x ``rows`` and
+        return the process, in bytes: its stdout carries everything the terminal shows (stderr included, as a
+        terminal has one output), its stdin takes keystrokes, and ``change_terminal_size`` resizes it. The caller
+        closes it; closing the channel hangs the terminal up, which ends what runs on it."""
+        try:
+            return await self.conn.create_process(
+                "exec /bin/sh -c " + shlex.quote(command),
+                term_type="xterm-256color",
+                term_size=(cols, rows),
+                encoding=None,
+            )
+        except (asyncssh.Error, OSError) as exc:
+            raise SSHError(f"Could not open a terminal: {exc}") from exc
+
     async def put(self, local: Path, remote: str, mode: int | None = None) -> None:
         """Upload ``local`` to ``remote``, then set its permissions to ``mode`` when given."""
         try:
