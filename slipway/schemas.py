@@ -416,8 +416,17 @@ class Route(BaseModel):
 
 
 class VolumeMapping(BaseModel):
+    """A host path or named volume mounted in the container. Compose mode names the ``service`` it is mounted in
+    (added to the compose file's own volumes by ``deployer.compose_volumes_file``); other modes have none."""
+
     source: Str = Field(min_length=1, max_length=255)
     target: Str = Field(min_length=1, max_length=255)
+    service: Annotated[str, Field(max_length=128, pattern=r"^$|" + ports.SERVICE_RE.pattern), NoNul] | None = None
+
+    @field_validator("service")
+    @classmethod
+    def _service(cls, v: str | None) -> str | None:
+        return v or None
 
     @field_validator("source")
     @classmethod

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon, badge, meter, empty %}
-{% from "_instance_rows.html" import port_row, volume_row, route_row %}
+{% from "_instance_rows.html" import port_row, volume_row, compose_volume_row, route_row %}
 {% set editing = instance is not none %}
 {# Where the code comes from: a repository (Dockerfile, compose, app) or a public container image. #}
 {# A repository can be added by URL right on this form by anyone who may add repositories. #}
@@ -145,7 +145,7 @@
         <div class="field" data-show-when="build_source=compose">
           <label for="cf">Compose file</label>
           <input class="input mono" id="cf" name="compose_file" {{ 'disabled' if paths_locked }} value="{{ instance.compose_file if editing else (selected_repo.compose_file if selected_repo and selected_repo.compose_file else 'docker-compose.yml') }}">
-          <span class="help">A path from the repository's root, such as <code>docker/docker-compose.yml</code>. Ports and volumes come from the compose file; host ports can be changed under Runtime Configuration. The variables below override the repository's <code>.env</code> (next to the compose file) and are passed literally.</span>
+          <span class="help">A path from the repository's root, such as <code>docker/docker-compose.yml</code>. Ports and volumes come from the compose file; host ports can be changed, and volumes added, under Runtime Configuration. The variables below override the repository's <code>.env</code> (next to the compose file) and are passed literally.</span>
           {% if not editing %}<div data-compose-env data-repo-select="#repo-select" data-branch-select="#branch-select" hidden></div>{% endif %}
         </div>
         <div class="stack" style="gap: 14px" data-show-when="build_source=app" data-app-form
@@ -287,6 +287,15 @@
           </div>
           <div><button class="btn btn-sm" type="button" data-add-row="#override-rep">{{ icon("plus", "i-sm") }} Add port override</button></div>
           <span class="help">Publish a service's container port on a different host port without changing the compose file. If the compose file takes that port from a variable (<code>"${WEB_PORT:-8080}:80"</code>), Slipway sets the variable, so other values that use it follow. Container ports stay the same, so services still reach each other as before.</span>
+        </div>
+        <div class="field" data-show-when="build_source=compose">
+          <span class="label-text">Extra volumes <span class="subtle">(optional)</span></span>
+          <div class="repeater" id="compose-vol-rep" data-repeater="volumes" data-min-keys="3">
+            {% for vol in (instance.volumes if editing and instance.build_source == "compose" else []) %}{{ compose_volume_row(vol) }}{% endfor %}
+            <template>{{ compose_volume_row() }}</template>
+          </div>
+          <div><button class="btn btn-sm" type="button" data-add-row="#compose-vol-rep">{{ icon("plus", "i-sm") }} Add volume</button></div>
+          <span class="help">Mount a host folder or a named volume in one of the compose file's services, in addition to the volumes the file declares, without changing it. A named volume the host already has (a network share on the host's page, say) is used as it is; a new name is created under exactly that name. The next deploy applies them.</span>
         </div>
         <label class="check">
           <input type="checkbox" name="auto_ports" {{ 'checked' if not editing or instance.auto_ports }}>

@@ -59,6 +59,7 @@ from slipway.schemas import (
     RestoreIn,
     SnapshotOut,
     SnapshotTake,
+    VolumeMapping,
     deployment_out,
     deployment_outs,
     instance_outs,
@@ -366,6 +367,30 @@ async def list_instances(ctx: Reader, db: DB, host_id: uuid.UUID | None = None, 
     return await instance_outs(db, instances, unreadable=await unreadable_env_ids(db, instances))
 
 
+def _check_volumes(build_source: str, volumes: list[VolumeMapping] | None) -> None:
+    """Volume mappings fit the build mode: compose ones name a service, others don't; app instances have none."""
+    if not volumes:
+        return
+    if build_source == BuildSource.APP:
+        raise HTTPException(UNPROCESSABLE, "An app instance mounts the volumes its slipway.yml declares")
+    seen: set[tuple[str | None, str]] = set()
+    for v in volumes:
+        if build_source == BuildSource.COMPOSE and not v.service:
+            raise HTTPException(UNPROCESSABLE, f"Name the compose service to mount {v.source} in")
+        if build_source != BuildSource.COMPOSE and v.service:
+            raise HTTPException(UNPROCESSABLE, "Only compose instances mount volumes in a named service")
+        key = (v.service, v.target)
+        if key in seen:
+            where = f" in {v.service}" if v.service else ""
+            raise HTTPException(UNPROCESSABLE, f"{v.target} is mounted twice{where}")
+        seen.add(key)
+
+
+def _volume_rows(volumes: list[VolumeMapping]) -> list[dict[str, Any]]:
+    """``Instance.volumes`` rows: {source, target} with the compose service, when there is one."""
+    return [v.model_dump(exclude_none=True) for v in volumes]
+
+
 @router.post("", status_code=201)
 async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, db: DB) -> InstanceOut:
     if body.deploy and not ctx.can(Perm.DEPLOYMENTS_CREATE):
@@ -395,6 +420,7 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
         raise HTTPException(status.HTTP_409_CONFLICT, f"An instance named '{slug}' already exists")
     await _check_slug_free(db, slug)
     await _check_hostnames(db, body.routes, None)
+    _check_volumes(body.build_source, body.volumes)
     await _check_folder(db, host, _folder_of(host, slug, body.deploy_dir or None), None)
     if image:
         ref = registry.parse(body.image or "")  # already checked by the schema
@@ -440,7 +466,7 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
         app_services=body.app_services,
         env=body.env or {},
         ports=[p.model_dump() for p in body.ports or []],
-        volumes=[v.model_dump() for v in body.volumes or []],
+        volumes=_volume_rows(body.volumes or []),
         auto_ports=True if body.auto_ports is None else body.auto_ports,
         port_overrides=[o.model_dump() for o in body.port_overrides or []],
         routes=[r.model_dump() for r in body.routes or []],
@@ -610,6 +636,7 @@ async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Wri
         if data.get("image") == instance.image:
             data.pop("image")
     await _check_seed_update(db, ctx, instance, data)
+    _check_volumes(data.get("build_source") or instance.build_source, body.volumes)
     changing = {f for f in _PLACEMENT_FIELDS if data.get(f) is not None and data[f] != getattr(instance, f)}
     if "host_id" in changing:
         target = await db.get(Host, data["host_id"])
@@ -726,7 +753,7 @@ async def _apply_update(
     if body.ports is not None:
         instance.ports = [p.model_dump() for p in body.ports]
     if body.volumes is not None:
-        instance.volumes = [v.model_dump() for v in body.volumes]
+        instance.volumes = _volume_rows(body.volumes)
     if body.auto_ports is not None:
         instance.auto_ports = body.auto_ports
     if body.port_overrides is not None:
