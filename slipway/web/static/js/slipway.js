@@ -1,12 +1,12 @@
 /* Slipway front-end: small, dependency-free progressive enhancement.
  *
  * Declarative hooks used by the templates:
- *   <button data-api="POST /api/v1/..." data-confirm="..." data-then="reload|redirect:/x|redirect:/x/{id}">
+ *   <button data-api="POST /api/v1/..." data-confirm="..." data-then="reload|redirect:/x|redirect:/x/{id}|load:#el">
  *   <form data-form="POST /api/v1/..." data-then="...">   (fields → JSON; see serialize())
  *   <form data-omit-unchanged="field ...">                 (leave those fields out of the body unless the user changed them)
  *   <button data-open="dialog-id">, <button data-close>
  *   <pre data-deploy-log="/api/v1/deployments/<id>">       (live build log)
- *   <div data-load="/api/v1/..." data-render="containers|unmanaged|host_ports|logs|readme">
+ *   <div data-load="/api/v1/..." data-render="containers|unmanaged|host_ports|host_shares|logs|readme">
  *   <button data-claim="<n>"> in the unmanaged list opens #claim-dialog filled from that group
  *   <button data-copy="text"> / data-copy-target="#el"
  *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields)
@@ -126,6 +126,11 @@
   function then(spec, data) {
     if (!spec) return;
     if (spec === "reload") return location.reload();
+    if (spec.startsWith("load:")) { // read one data-load block again, not the whole page
+      const el = $(spec.slice(5));
+      if (el) load(el);
+      return;
+    }
     if (spec === "download") {
       // A snapshot export: the one-time link streams the file (same origin only).
       if (!data || !data.url) return;
@@ -630,6 +635,9 @@
     tick();
   }
 
+  // The templates' icon() macro, for markup built here.
+  const iconSvg = (name) => `<svg class="i i-sm" aria-hidden="true"><use href="/static/img/icons.svg#${name}"></use></svg>`;
+
   // ----------------------------------------------------- lazy loaders
   const renderers = {
     containers(el, rows) {
@@ -713,6 +721,52 @@
         (showEnv ? "<th>Environment</th>" : "") + "<th>State</th></tr></thead><tbody>" +
         rows.map((r) => `<tr><td>${port(r)}</td><td>${usedBy(r)}</td>${showEnv ? `<td>${env(r)}</td>` : ""}<td>${state(r)}</td></tr>`).join("") +
         "</tbody></table></div>");
+      el.innerHTML = parts.join("");
+    },
+    // GET /hosts/{id}/shares: the NFS and SMB shares on the host (Docker volumes) and the containers using each.
+    host_shares(el, data) {
+      const ds = el.dataset;
+      const canWrite = ds.canWrite !== undefined;
+      const rows = (data && data.shares) || [];
+      const parts = [];
+      if (data && data.warning) parts.push(`<div class="card-body"><div class="callout warning">${esc(data.warning)}</div></div>`);
+      if (!rows.length) {
+        if (data && data.live) {
+          parts.push('<div class="card-body"><p class="muted">No NFS or SMB shares on this host yet.' +
+            (canWrite ? " Add one, then mount it in a container by its volume name." : "") + "</p></div>");
+        }
+        el.innerHTML = parts.join("");
+        return;
+      }
+      const base = `/api/v1/hosts/${encodeURIComponent(ds.host)}/shares/`;
+      const share = (s) => `<span class="chip">${s.kind === "nfs" ? "NFS" : "SMB"}</span> <span class="mono">${esc(s.source)}</span>` +
+        `<br><span class="subtle">${s.kind === "smb" ? (s.username ? `as <span class="mono">${esc(s.username)}</span>` : "guest") + " · " : ""}` +
+        `${s.version && s.version !== "auto" ? `version ${esc(s.version)}` : "version auto"} · ${s.read_only ? "read-only" : "read-write"}</span>`;
+      const usedBy = (s) => {
+        if (!s.in_use) return '<span class="muted">No container yet</span>';
+        if (s.used_by.every((u) => !u.container)) return `${s.in_use} container${s.in_use === 1 ? "" : "s"}`;
+        return s.used_by.map((u) => {
+          const who = u.instance ? `<a href="/instances/${esc(u.instance.id)}"><strong>${esc(u.instance.name)}</strong></a> <span class="subtle mono">${esc(u.container)}</span>`
+            : `<strong class="mono">${esc(u.container)}</strong>`;
+          return `${who}${u.state && u.state !== "running" ? ` <span class="badge plain">${esc(u.state)}</span>` : ""}`;
+        }).join("<br>");
+      };
+      const actions = (s) => {
+        const url = base + encodeURIComponent(s.name);
+        const out = [`<button class="btn btn-sm" type="button" data-copy="${esc(s.snippet)}" title="Copy the compose lines that mount ${esc(s.name)}">${iconSvg("copy")} Compose</button>`];
+        if (canWrite) {
+          out.push(`<button class="btn btn-sm" type="button" data-api="POST ${url}/test" data-success-field="message" title="Mount it in a throwaway container">Test</button>`);
+          out.push(s.in_use
+            ? `<button class="btn btn-sm btn-danger" type="button" disabled title="Containers still use it">${iconSvg("trash")}</button>`
+            : `<button class="btn btn-sm btn-danger" type="button" data-api="DELETE ${url}" data-confirm="Remove the volume ${esc(s.name)}? The files on ${esc(s.server || "the server")} stay where they are." data-success="Removed ${esc(s.name)}" data-then="load:#host-shares" aria-label="Remove ${esc(s.name)}">${iconSvg("trash")}</button>`);
+        }
+        return out.join(" ");
+      };
+      parts.push('<div class="table-wrap"><table class="table host-shares"><thead><tr><th>Volume</th><th>Share</th><th>Used by</th><th></th></tr></thead><tbody>' +
+        rows.map((s) => `<tr><td><strong class="mono">${esc(s.name)}</strong>${s.managed ? "" : ' <span class="badge plain" title="Made outside Slipway">Added by hand</span>'}</td>` +
+          `<td>${share(s)}</td><td>${usedBy(s)}</td><td class="actions-cell">${actions(s)}</td></tr>`).join("") +
+        "</tbody></table></div>");
+      parts.push(`<div class="card-foot"><span class="subtle">In a compose file, list the volume under the service's <code>volumes</code> (<code>media:/media</code>) and declare it at the top level with <code>external: true</code>. With <code>docker run</code>: <code>-v media:/media</code>.</span></div>`);
       el.innerHTML = parts.join("");
     },
     // GET /instances/{id}/backups?check=true. The rows match the server-rendered ones (pages.backup_present).
@@ -1278,6 +1332,19 @@
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-reload-target]");
     if (btn) { const el = $(btn.dataset.reloadTarget); if (el) load(el); }
+  });
+
+  // Add share (host page): once the share mounted, close the dialog, say what it holds and list it.
+  document.addEventListener("slipway:success", (ev) => {
+    const form = ev.target.closest && ev.target.closest("form[data-share-form]");
+    if (!form) return;
+    const dlg = form.closest("dialog");
+    if (dlg) dlg.close();
+    form.reset();
+    form.dispatchEvent(new Event("change"));
+    toast((ev.detail && ev.detail.message) || "Share added");
+    const list = $("#host-shares");
+    if (list) load(list);
   });
 
   // ------------------------------------------------- rows that open in place

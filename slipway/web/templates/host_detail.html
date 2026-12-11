@@ -210,6 +210,19 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
   </div>
 </section>
 
+{% set can_shares = auth.can(Perm.HOSTS_WRITE) and host.is_pinned and not hv.off.check and not host.setup_running %}
+<section class="card" id="shares">
+  <div class="card-head"><span class="head-icon">{{ icon("share", "i-lg") }}</span>
+    <div><h2>Network shares</h2><p>NFS and SMB shares {{ host.name }}'s containers can mount, kept as Docker volumes. Docker mounts a share when a container that uses it starts, and again after a restart: nothing goes in <code>/etc/fstab</code>.</p></div>
+    <span class="spacer"></span>
+    {% if host.is_pinned %}<button class="btn btn-sm" data-reload-target="#host-shares">{{ icon("sync", "i-sm") }} Refresh</button>{% endif %}
+    {% if can_shares %}<button class="btn btn-sm btn-primary" data-open="add-share">{{ icon("plus", "i-sm") }} Add share</button>{% endif %}
+  </div>
+  <div id="host-shares" {% if host.is_pinned %}data-load="/api/v1/hosts/{{ host.id }}/shares" data-render="host_shares" data-host="{{ host.id }}"{% if can_shares %} data-can-write{% endif %}{% endif %}>
+    <div class="card-body"><p class="muted">{{ "Loading…" if host.is_pinned else "Verify the connection first." }}</p></div>
+  </div>
+</section>
+
 {% if auth.can(Perm.INSTANCES_READ) %}
 {% set can_repos = auth.can(Perm.REPOS_READ) %}
 <section class="card">
@@ -249,6 +262,85 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
       <span class="help">Root, or a user that can use <code>sudo</code>.</span>
     </div>
     <div class="modal-foot"><button class="btn" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit">Set up</button></div>
+  </form>
+</dialog>
+{% endif %}
+
+{% if can_shares %}
+<dialog class="modal" id="add-share" style="width: min(680px, calc(100vw - 32px))">
+  <form method="post" action="/js-required" data-form="POST /api/v1/hosts/{{ host.id }}/shares" data-share-form>
+    <div class="modal-head"><h2>Add a network share to {{ host.name }}</h2><button class="icon-btn" type="button" data-close aria-label="Close">{{ icon("x") }}</button></div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="field span-2">
+          <span class="label-text">Kind</span>
+          <div class="choice-grid">
+            <label class="choice"><input type="radio" name="kind" value="smb" checked><span><strong>SMB</strong><small>Windows and Samba shares, Unraid and most NAS boxes.</small></span></label>
+            <label class="choice"><input type="radio" name="kind" value="nfs"><span><strong>NFS</strong><small>Linux exports. Access is by this host's address, not a login.</small></span></label>
+          </div>
+        </div>
+        <div class="field span-2" data-show-when="kind=smb">
+          <label for="share-smb-source">Share</label>
+          <input class="input mono" id="share-smb-source" name="source" placeholder="//nas.local/media" autocomplete="off" data-required-when="kind=smb">
+          <span class="help">Paste it as you have it: <code>//nas/media</code>, <code>\\nas\media</code> or <code>smb://nas/media</code>. Add a folder to mount only that part: <code>//nas/media/movies</code>.</span>
+        </div>
+        <div class="field span-2" data-show-when="kind=nfs">
+          <label for="share-nfs-source">Export</label>
+          <input class="input mono" id="share-nfs-source" name="source" placeholder="nas.local:/mnt/user/media" autocomplete="off" data-required-when="kind=nfs">
+          <span class="help">The server, a colon, then the exported path. The export must allow <span class="mono">{{ host.client_address }}</span>, the address {{ host.name }} reaches it from.</span>
+        </div>
+        <div class="field" data-show-when="kind=smb">
+          <label for="share-user">User name <span class="subtle">(optional)</span></label>
+          <input class="input mono" id="share-user" name="username" autocomplete="off" placeholder="jim or HOME\jim">
+          <span class="help">Empty for guest access. A domain account: <code>DOMAIN\user</code>.</span>
+        </div>
+        <div class="field" data-show-when="kind=smb">
+          <label for="share-pw">Password</label>
+          <input class="input" id="share-pw" name="password" type="password" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="share-name">Volume name <span class="subtle">(optional)</span></label>
+          <input class="input mono" id="share-name" name="name" placeholder="media" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}" autocomplete="off">
+          <span class="help">What containers call it. Empty: the share's last folder.</span>
+        </div>
+        <div class="field" data-show-when="kind=smb">
+          <label for="share-smb-version">SMB version</label>
+          <select class="input" id="share-smb-version" name="version">
+            <option value="auto" selected>Auto (best both sides speak)</option>
+            <option value="3.1.1">3.1.1</option><option value="3.0">3.0</option><option value="2.1">2.1</option>
+            <option value="2.0">2.0</option><option value="1.0">1.0 (old devices only)</option>
+          </select>
+        </div>
+        <div class="field" data-show-when="kind=nfs">
+          <label for="share-nfs-version">NFS version</label>
+          <select class="input" id="share-nfs-version" name="version">
+            <option value="4" selected>4</option><option value="4.1">4.1</option><option value="4.2">4.2</option><option value="3">3</option>
+          </select>
+        </div>
+        <div class="field" data-show-when="kind=smb">
+          <label for="share-uid">Files owned by user ID <span class="subtle">(optional)</span></label>
+          <input class="input mono" id="share-uid" name="uid" type="number" min="0" placeholder="{{ '99' if (host.os_info or '').startswith('Unraid') else '1000' }}">
+        </div>
+        <div class="field" data-show-when="kind=smb">
+          <label for="share-gid">and group ID <span class="subtle">(optional)</span></label>
+          <input class="input mono" id="share-gid" name="gid" type="number" min="0" placeholder="{{ '100' if (host.os_info or '').startswith('Unraid') else '1000' }}">
+        </div>
+        <div class="field span-2" data-show-when="kind=smb">
+          <span class="help">SMB shows every file as one owner. Set it to the user your containers run as (their <code>PUID</code>/<code>PGID</code>) so they can write; empty means root.</span>
+        </div>
+        <div class="field span-2">
+          <label class="check"><input type="checkbox" name="read_only"><span><strong>Read-only</strong><br><span class="subtle">Containers can read the share but not change it.</span></span></label>
+        </div>
+        <details class="field span-2">
+          <summary class="subtle">More mount options</summary>
+          <input class="input mono" id="share-extra" name="extra_options" placeholder="noatime,file_mode=0664" autocomplete="off" style="margin-top: 8px" aria-label="More mount options">
+          <span class="help">Comma-separated, passed to the kernel as they are.</span>
+        </details>
+      </div>
+      <p class="subtle" data-show-when="kind=smb">Docker keeps the password in the volume's settings on {{ host.name }}, where anyone in its <code>docker</code> group can read it. Slipway doesn't store it.</p>
+      <p class="subtle">Slipway mounts the share once in a throwaway container to check it works. If it doesn't, nothing is added and you'll see why.</p>
+    </div>
+    <div class="modal-foot"><button class="btn" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit">Add share</button></div>
   </form>
 </dialog>
 {% endif %}
