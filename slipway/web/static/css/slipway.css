@@ -889,3 +889,12 @@ a.provider-chip:hover { text-decoration: underline; }
 
 /* The instance page's Switchyard card: a failed read shows its callout inside the card's padding. */
 #switchyard-records > .callout { margin: 0 20px 20px; }
+
+/* ------------------------------------------------------------------ shell */
+.shell .card-head { align-items: center; flex-wrap: wrap; }
+.shell-pick .input { min-width: 260px; }
+.shell-screen {
+  background: #0B0B0D; border-radius: 0 0 var(--radius-card) var(--radius-card); padding: 10px 12px;
+  height: max(360px, calc(100vh - 300px));
+}
+.shell-screen .xterm { height: 100%; }

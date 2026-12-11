@@ -29,6 +29,7 @@
       <button class="btn" data-api="POST /api/v1/instances/{{ instance.id }}/actions/restart" data-success="Restarted" data-then="reload" {% if held or stale_off %}disabled title="{{ held or stale_off }}"{% endif %}>{{ icon("restart") }} Restart</button>
     {% endif %}
     {% if logs_url %}<a class="btn" href="{{ logs_url }}" target="_blank" rel="noopener" title="This instance's logs in Tideline">{{ icon("logs") }} Logs</a>{% endif %}
+    {% if auth.can(Perm.INSTANCES_SHELL) and live %}<a class="btn" href="/instances/{{ instance.id }}/shell" target="_blank" rel="noopener" title="Open a shell in one of {{ instance.name }}'s containers">{{ icon("terminal") }} Shell</a>{% endif %}
     {% if migrate_hosts %}<button class="btn" type="button" data-open="migrate-dialog" {{ 'disabled' if instance.status == 'deploying' or active_job }}>{{ icon("hosts") }} Migrate</button>
     {% elif can_migrate %}<button class="btn" type="button" disabled title="Add another host first">{{ icon("hosts") }} Migrate</button>
     {% elif migrate_refused and (instance.current_commit_sha or instance.claim_pending) %}<button class="btn" type="button" disabled title="{{ migrate_refused }}">{{ icon("hosts") }} Migrate</button>{% endif %}
@@ -212,7 +213,7 @@
   <section class="card">
     <div class="card-head"><span class="head-icon">{{ icon("instances", "i-lg") }}</span><div><h2>Containers</h2><p>Live from <code>docker ps</code> on {{ instance.host.name }}</p></div>
       <span class="spacer"></span>{% if live %}<button class="btn btn-sm" data-reload-target="#containers">{{ icon("sync", "i-sm") }} Refresh</button>{% endif %}</div>
-    <div class="card-body" id="containers" {% if live %}data-load="/api/v1/instances/{{ instance.id }}/containers" data-render="containers"{% endif %}>
+    <div class="card-body" id="containers" {% if live %}data-load="/api/v1/instances/{{ instance.id }}/containers" data-render="containers"{% if auth.can(Perm.INSTANCES_SHELL) %} data-shell="/instances/{{ instance.id }}/shell"{% endif %}{% endif %}>
       {% if live %}<p class="muted">Loading…</p>{% else %}<p class="muted">Not deployed yet.</p>{% endif %}
     </div>
   </section>

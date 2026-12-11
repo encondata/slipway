@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% from "_macros.html" import icon %}
+{% block title %}Shell · {{ instance.name }}{% endblock %}
+{% block head %}
+  <link rel="stylesheet" href="/static/vendor/xterm/xterm.css?v={{ asset_version() }}">
+  <script src="/static/vendor/xterm/xterm.js?v={{ asset_version() }}" defer></script>
+  <script src="/static/vendor/xterm/addon-fit.js?v={{ asset_version() }}" defer></script>
+  <script src="/static/js/shell.js?v={{ asset_version() }}" defer></script>
+{% endblock %}
+{% block content %}
+{% set hostless = instance.host is none %}
+{% set live = instance.status != "created" and not hostless %}
+<div class="page-head">
+  <div>
+    <div class="breadcrumb"><a href="/instances">Instances</a>{{ icon("chevron-right", "i-sm") }}<a href="/instances/{{ instance.id }}">{{ instance.name }}</a>{{ icon("chevron-right", "i-sm") }}<span>Shell</span></div>
+    <h1>Shell</h1>
+    <p class="lede">A shell in one of {{ instance.name }}'s running containers{% if not hostless %} on {{ instance.host.name }}{% endif %}, through <code>docker exec</code>. It runs as the container's user, and closing this page ends it.</p>
+  </div>
+</div>
+
+{% if not live %}
+<div class="callout warning">{{ icon("alert") }}<div>{% if hostless %}{{ instance.name }} has no host: its data is in a managed database, so there is no container to open a shell in.{% else %}{{ instance.name }} isn't deployed yet, so it has no containers.{% endif %}</div></div>
+{% else %}
+<section class="card shell" id="shell" data-instance="{{ instance.id }}" data-container="{{ container }}">
+  <div class="card-head">
+    <span class="head-icon accent">{{ icon("terminal", "i-lg") }}</span>
+    <label class="shell-pick"><span class="sr-only">Container</span>
+      <select class="input mono" id="shell-container" aria-label="Container" disabled><option>Reading containers…</option></select>
+    </label>
+    <button class="btn btn-primary" type="button" id="shell-connect" disabled>{{ icon("play", "i-sm") }} <span>Connect</span></button>
+    <span class="spacer"></span>
+    <span class="badge" id="shell-state" role="status">Not connected</span>
+  </div>
+  <div class="shell-screen" id="shell-screen"></div>
+</section>
+{% endif %}
+{% endblock %}

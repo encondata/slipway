@@ -642,10 +642,18 @@
   const renderers = {
     containers(el, rows) {
       if (!rows.length) { el.innerHTML = '<p class="muted">No containers found on the host.</p>'; return; }
-      el.innerHTML = '<div class="table-wrap"><table class="table"><thead><tr><th>Container</th><th>Image</th><th>State</th><th>Status</th><th>Ports</th></tr></thead><tbody>' +
+      // data-shell (instances:shell): each running container links to the Shell page, opened on it.
+      const shell = el.dataset.shell;
+      const shellCell = (r) => {
+        if (!shell) return "";
+        if (r.State !== "running") return "<td></td>";
+        const name = String(r.Names).split(",")[0];
+        return `<td class="actions-cell"><a class="btn btn-sm" href="${esc(shell)}?container=${encodeURIComponent(name)}" target="_blank" rel="noopener" title="Open a shell in ${esc(name)}">${iconSvg("terminal")} Shell</a></td>`;
+      };
+      el.innerHTML = '<div class="table-wrap"><table class="table"><thead><tr><th>Container</th><th>Image</th><th>State</th><th>Status</th><th>Ports</th>' + (shell ? '<th><span class="sr-only">Shell</span></th>' : "") + '</tr></thead><tbody>' +
         rows.map((r) => {
           const cls = r.State === "running" ? "success" : r.State === "exited" ? "error" : "";
-          return `<tr><td><strong>${esc(r.Names)}</strong></td><td class="mono subtle">${esc(r.Image)}</td><td><span class="badge ${cls}">${esc(r.State)}</span></td><td class="muted">${esc(r.Status)}</td><td class="mono subtle">${esc(r.Ports)}</td></tr>`;
+          return `<tr><td><strong>${esc(r.Names)}</strong></td><td class="mono subtle">${esc(r.Image)}</td><td><span class="badge ${cls}">${esc(r.State)}</span></td><td class="muted">${esc(r.Status)}</td><td class="mono subtle">${esc(r.Ports)}</td>${shellCell(r)}</tr>`;
         }).join("") + "</tbody></table></div>";
     },
     unmanaged(el, groups) {

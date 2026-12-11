@@ -22,6 +22,7 @@ class Perm(StrEnum):
     INSTANCES_READ = "instances:read"
     INSTANCES_WRITE = "instances:write"
     INSTANCES_OPERATE = "instances:operate"
+    INSTANCES_SHELL = "instances:shell"
     DEPLOYMENTS_READ = "deployments:read"
     DEPLOYMENTS_CREATE = "deployments:create"
     ANALYTICS_READ = "analytics:read"
@@ -60,6 +61,10 @@ PERMISSION_DESCRIPTIONS: dict[str, str] = {
         "a compose instance runs whatever its branch's compose file defines, as root on the host)"
     ),
     Perm.INSTANCES_OPERATE: "Start, stop and restart instances",
+    Perm.INSTANCES_SHELL: (
+        "Open a shell in an instance's running containers from the instance page (privileged: the shell runs as "
+        "the container's user, often root, with the container's secrets and data)"
+    ),
     Perm.DEPLOYMENTS_READ: "View deployments and build output",
     Perm.DEPLOYMENTS_CREATE: (
         "Trigger deployments (for compose instances, together with push access to the branch "
@@ -145,6 +150,7 @@ SYSTEM_ROLES: dict[str, dict[str, object]] = {
             Perm.REPOS_SYNC,
             Perm.INSTANCES_WRITE,
             Perm.INSTANCES_OPERATE,
+            Perm.INSTANCES_SHELL,
             Perm.DEPLOYMENTS_CREATE,
             Perm.DATA_BACKUP,
             Perm.DATA_RESTORE,
