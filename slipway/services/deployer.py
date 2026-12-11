@@ -46,6 +46,7 @@ import contextlib
 import contextvars
 import hashlib
 import io
+import json
 import logging
 import posixpath
 import queue
@@ -297,6 +298,11 @@ class InstancePaths:
         return f"{self.shared}/compose.ports.yml"
 
     @property
+    def volumes_override_file(self) -> str:
+        """Compose mode: adds the instance's own volume mappings to the compose file's services."""
+        return f"{self.shared}/compose.volumes.yml"
+
+    @property
     def resolved_compose_file(self) -> str:
         """Compose mode, older Compose only: the whole resolved compose file with the moved ports.
 
@@ -413,13 +419,15 @@ def _project_dir(instance: Instance, release_dir: str) -> str:
 
 
 def _compose(
-    instance: Instance, override: str | None = None, *, resolved: str | None = None, release_dir: str | None = None
+    instance: Instance, override: str | None = None, *, resolved: str | None = None, release_dir: str | None = None,
+    volumes: str | None = None,
 ) -> str:
     """The compose command line.
 
-    The port files are only passed where containers are created (start, stop, restart and logs do
-    not depend on the host ports): ``override`` is added after the compose file, and ``resolved``
-    replaces it, keeping the project directory in ``release_dir``.
+    The extra files are only passed where containers are created (start, stop, restart and logs do
+    not depend on them): ``volumes`` (the instance's own volume mappings) and then ``override`` (the
+    ports) are added after the compose file, and ``resolved`` replaces all of them, keeping the
+    project directory in ``release_dir``; it already holds the volume mappings.
     """
     env_file = paths_for(instance).env_file
     base = f"docker compose -p {q(instance.compose_project)} --env-file {q(env_file)}"
@@ -427,20 +435,20 @@ def _compose(
         if release_dir is None:
             raise ValueError("resolved needs release_dir")
         return f"{base} --project-directory {q(_project_dir(instance, release_dir))} -f {q(resolved)}"
-    extra = f" -f {q(override)}" if override else ""
+    extra = "".join(f" -f {q(f)}" for f in (volumes, override) if f)
     return f"{base} -f {q(instance.compose_file)}{extra}"
 
 
 def compose_config_command(
     instance: Instance, release_dir: str, *, override: str | None = None, resolved: str | None = None,
-    interpolate: bool = True,
+    volumes: str | None = None, interpolate: bool = True,
 ) -> str:
     """Print the resolved compose file as JSON, as a hex dump (``od``) so it arrives byte for byte.
 
     Run after the merged ``.env`` is in place. On failure prints Compose's error instead. The
     output holds environment values: it is parsed, never logged.
     """
-    compose = _compose(instance, override, resolved=resolved, release_dir=release_dir)
+    compose = _compose(instance, override, resolved=resolved, release_dir=release_dir, volumes=volumes)
     flag = "" if interpolate else " --no-interpolate"
     return (
         f"cd {q(release_dir)} && "
@@ -539,21 +547,23 @@ def compose_env_command(instance: Instance, release_dir: str) -> str:
 
 
 def build_commands(
-    instance: Instance, release_dir: str, sha: str, *, override: str | None = None, resolved: str | None = None
+    instance: Instance, release_dir: str, sha: str, *, override: str | None = None, resolved: str | None = None,
+    volumes: str | None = None,
 ) -> list[str]:
     """Commands (run in order) that build and start a release.
 
     When Slipway moved ports that the compose file fixes, ``override`` is the ports override file,
-    or ``resolved`` the whole resolved compose file to use instead (older Compose).
+    or ``resolved`` the whole resolved compose file to use instead (older Compose). ``volumes`` is the
+    file with the instance's own volume mappings (``compose_volumes_file``).
     """
     paths = paths_for(instance)
     label = _label(instance)
     if instance.build_source == BuildSource.COMPOSE:
+        compose = _compose(instance, override, resolved=resolved, release_dir=release_dir, volumes=volumes)
         return [
             compose_env_command(instance, release_dir),
             _remove_containers(instance),
-            f"cd {q(release_dir)} && {_compose(instance, override, resolved=resolved, release_dir=release_dir)} "
-            "up -d --build --remove-orphans",
+            f"cd {q(release_dir)} && {compose} up -d --build --remove-orphans",
         ]
 
     image = f"slipway/{instance.slug}:{sha[:12]}"
@@ -2488,16 +2498,17 @@ def _port_mismatch(instance: Instance, plan: ports.PortPlan, applied: list[ports
 
 async def _prepare_compose_ports(
     remote: ssh.RemoteSession, instance: Instance, release: str, env: dict[str, str], sink: LogSink,
-    tarball: Path | None = None,
+    tarball: Path | None = None, *, volumes: str | None = None,
 ) -> dict[str, str]:
     """Check the compose file's host ports and pass any that move back to Compose.
 
     Runs after ``shared/.env`` is merged. Returns the port file arguments for ``build_commands``:
     ``{}``, ``{"override": ...}`` or, when this Compose ignores ``!override``, ``{"resolved": ...}``.
+    ``volumes`` (the volume mappings' file) is read with the compose file, so a resolved file holds them.
     """
     paths = paths_for(instance)
     await sink.line("Checking the host ports the compose file publishes")
-    config = await _compose_config(remote, instance, release)
+    config = await _compose_config(remote, instance, release, volumes=volumes)
     raw = await _port_variables_source(remote, instance, release, tarball)
     declared = ports.compose_bindings(config, raw)
     plan = await _plan_ports(remote, instance, declared, sink)
@@ -2518,7 +2529,7 @@ async def _prepare_compose_ports(
         await sink.line(f"Wrote host port changes to {paths.ports_override_file}")
         files = {"override": paths.ports_override_file}
     # Check that Compose applied them before anything starts.
-    applied = ports.compose_bindings(await _compose_config(remote, instance, release, **files))
+    applied = ports.compose_bindings(await _compose_config(remote, instance, release, volumes=volumes, **files))
     if _port_tuples(applied) == _port_tuples(plan.bindings):
         return files
     if override is None:
@@ -2530,10 +2541,10 @@ async def _prepare_compose_ports(
         f"Docker Compose on {data.host_label(instance)} does not support !override (it needs 2.24.4 or later); "
         f"using the resolved compose file with the new ports, {paths.resolved_compose_file}"
     )
-    current = await _compose_config(remote, instance, release)  # with any variables set above
+    current = await _compose_config(remote, instance, release, volumes=volumes)  # with any variables set above
     await remote.write_text(paths.resolved_compose_file, ports.resolved_with_ports(current, plan))
     files = {"resolved": paths.resolved_compose_file}
-    applied = ports.compose_bindings(await _compose_config(remote, instance, release, **files))
+    applied = ports.compose_bindings(await _compose_config(remote, instance, release, volumes=volumes, **files))
     if _port_tuples(applied) != _port_tuples(plan.bindings):
         raise _port_mismatch(instance, plan, applied)
     return files
@@ -2961,8 +2972,11 @@ async def _install_compose(
         command = compose_env_command(instance, run.release)
         await sink.line(f"$ {command}")
         await remote.run(command, on_line=sink.line, scrub=sink.scrub, timeout=3600)
+        volumes = await _prepare_compose_volumes(remote, instance, run.release, sink)
     async with steps.step("ports"):
-        files = await _prepare_compose_ports(remote, instance, run.release, env, sink, run.tarball)
+        files = await _prepare_compose_ports(remote, instance, run.release, env, sink, run.tarball, volumes=volumes)
+    if volumes and "resolved" not in files:
+        files = {**files, "volumes": volumes}
     _, *start = build_commands(instance, run.release, sha, **files)
     async with steps.step("build"):
         await _run_commands(remote, instance, [compose_build_command(instance, run.release, **files)], run, sink)
@@ -2973,9 +2987,66 @@ async def _install_compose(
 
 
 def compose_build_command(instance: Instance, release_dir: str, *, override: str | None = None,
-                          resolved: str | None = None) -> str:
+                          resolved: str | None = None, volumes: str | None = None) -> str:
     """Build the compose file's images (Start's ``up --build`` then finds them in the cache)."""
-    return f"cd {q(release_dir)} && {_compose(instance, override, resolved=resolved, release_dir=release_dir)} build"
+    compose = _compose(instance, override, resolved=resolved, release_dir=release_dir, volumes=volumes)
+    return f"cd {q(release_dir)} && {compose} build"
+
+
+def compose_volumes_file(
+    mappings: list[dict[str, Any]], services: Iterable[str], declared: Iterable[str], existing: Iterable[str],
+) -> str:
+    """The compose file (JSON, which Compose reads as YAML) that adds the instance's volume mappings.
+
+    Each mapping is ``{service, source, target}``. A host path is bound as it is. A named volume the compose
+    file declares is the compose file's own (Compose prefixes it with the project name); any other name is
+    used as it is on the host: as an ``external`` volume when the host has it (a network share, say), else
+    Compose creates it under exactly that name. Raises DeployError for a service the compose file lacks.
+    """
+    services, declared, existing = set(services), set(declared), set(existing)
+    missing = sorted({str(m["service"]) for m in mappings if m.get("service") not in services})
+    if missing:
+        known = ", ".join(sorted(services)) or "none"
+        raise DeployError(f"The compose file has no service named {', '.join(missing)} for the volume mappings "
+                          f"(its services: {known}); change them under Configure on the instance's page")
+    by_service: dict[str, list[str]] = {}
+    top: dict[str, dict[str, Any]] = {}
+    for m in mappings:
+        source, target = str(m["source"]), str(m["target"])
+        by_service.setdefault(str(m["service"]), []).append(f"{source}:{target}")
+        if not source.startswith("/") and source not in declared:
+            top[source] = {"name": source, "external": True} if source in existing else {"name": source}
+    doc: dict[str, Any] = {"services": {s: {"volumes": v} for s, v in by_service.items()}}
+    if top:
+        doc["volumes"] = top
+    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+async def _prepare_compose_volumes(
+    remote: ssh.RemoteSession, instance: Instance, release: str, sink: LogSink,
+) -> str | None:
+    """Write the instance's own volume mappings to ``shared/compose.volumes.yml`` and check that Compose reads
+    it. Returns the file for ``build_commands``, or None when it has none: an instance without mappings runs no
+    command here, and a file left from earlier mappings is never passed to Compose."""
+    paths = paths_for(instance)
+    mappings = [v for v in instance.volumes or [] if v.get("service")]
+    if not mappings:
+        return None
+    config = await _compose_config(remote, instance, release)
+    names = sorted({str(m["source"]) for m in mappings if not str(m["source"]).startswith("/")})
+    existing: list[str] = []
+    if names:
+        probe = "; ".join(f"docker volume inspect {q(n)} >/dev/null 2>&1 && printf '%s\\n' {q(n)}" for n in names)
+        _, output = await remote.run(f"{probe}; true", check=False, timeout=60)
+        existing = [ln.strip() for ln in output.splitlines() if ln.strip() in names]
+    text = compose_volumes_file(mappings, (config.get("services") or {}).keys(), (config.get("volumes") or {}).keys(),
+                                existing)
+    await remote.write_text(paths.volumes_override_file, text)
+    for m in mappings:
+        await sink.line(f"Mounting {m['source']} at {m['target']} in {m['service']}")
+    await _compose_config(remote, instance, release, volumes=paths.volumes_override_file)  # Compose reads it
+    await sink.line(f"Wrote the volume mappings to {paths.volumes_override_file}")
+    return paths.volumes_override_file
 
 
 async def _images_exist(remote: ssh.RemoteSession, images: list[str]) -> bool:

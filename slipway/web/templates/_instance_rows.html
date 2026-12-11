@@ -22,6 +22,16 @@
 </div>
 {%- endmacro %}
 
+{% macro compose_volume_row(vol=None) -%}
+<div class="repeater-row compose-volume">
+  <input class="input mono" data-f="service" value="{{ vol.service if vol and vol.service else '' }}" placeholder="service" aria-label="Compose service" list="route-services" autocapitalize="off" spellcheck="false">
+  <input class="input mono" data-f="source" value="{{ vol.source if vol else '' }}" placeholder="/mnt/user/media or volume-name" aria-label="Host path or volume">
+  <span class="arrow">⟷</span>
+  <input class="input mono" data-f="target" value="{{ vol.target if vol else '' }}" placeholder="/data" aria-label="Container path">
+  <button class="icon-btn" type="button" data-remove-row title="Remove">{{ icon("trash", "i-sm") }}</button>
+</div>
+{%- endmacro %}
+
 {% macro route_row(r=None, default_tls="auto") -%}
 {% set tls = r.tls_mode if r else default_tls %}
 <div class="repeater-row route">

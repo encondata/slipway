@@ -107,7 +107,7 @@ def _valid_rows(rows: list[dict[str, Any]], model: type[PortMapping] | type[Volu
     out = []
     for row in rows:
         try:
-            out.append(model.model_validate(row).model_dump())
+            out.append(model.model_validate(row).model_dump(exclude={"service"} if model is VolumeMapping else None))
         except ValidationError:
             continue
     return out
@@ -242,7 +242,7 @@ async def claim(host_id: uuid.UUID, body: ClaimIn, ctx: Claimer, request: Reques
         claim_record.update(container_id=first.id, container_name=first.name)
         ports = [p.model_dump() for p in body.ports] if body.ports is not None else _valid_rows(
             discovery.dockerfile_ports(group), PortMapping)
-        volumes = [v.model_dump() for v in body.volumes] if body.volumes is not None else _valid_rows(
+        volumes = [v.model_dump(exclude={"service"}) for v in body.volumes] if body.volumes is not None else _valid_rows(
             discovery.dockerfile_volumes(group), VolumeMapping)
         for v in volumes:
             if v["source"].startswith("/") and _overlaps(v["source"], base):

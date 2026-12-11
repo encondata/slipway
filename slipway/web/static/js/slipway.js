@@ -1758,7 +1758,8 @@
         return to ? `${r.hostname} → ${to}` : r.hostname;
       });
       set("hostnames", app ? ["From slipway.yml", ...routes].join(", ") : routes.join(", ") || "None");
-      set("volumes", app ? "Defined by the app" : compose ? "Defined by compose file" : (data.volumes || []).map((v) => `${v.source} → ${v.target}`).join(", ") || "None");
+      const volumes = (data.volumes || []).map((v) => (v.service ? `${v.service} ` : "") + `${v.source} → ${v.target}`);
+      set("volumes", app ? "Defined by the app" : compose ? (volumes.length ? `Compose file, with ${volumes.join(", ")}` : "Defined by compose file") : volumes.join(", ") || "None");
     };
     form.addEventListener("input", update);
     form.addEventListener("change", update);
