@@ -255,7 +255,8 @@ async def test_edit_form_shows_the_instance_repository_even_when_archived(admin_
 
     page = (await admin_client.get(f"/instances/{inst['id']}/edit")).text
     picker = re.search(r'<select[^>]*id="repo-select".*?</select>', page, re.S).group(0)
-    assert "acme/zzz-web (archived)" in picker and "acme/aaa-other" not in picker
+    # Its own repository stays listed and picked though archived; the others are offered to switch to (a fork).
+    assert re.search(r'selected>acme/zzz-web \(archived\)</option>', picker) and "acme/aaa-other" in picker
     assert 'data-current="release"' in page
 
     async with get_sessionmaker()() as db:
