@@ -700,8 +700,19 @@ class _Run:
             async with steps.step("migrate_stop"):
                 # A failed deploy usually leaves the previous containers running: stop them if they are there.
                 await self.say(f"Stopping {inst.name} on {self.source.name}, if it runs")
-                status, _ = await self.src.run(deployer.control_command(inst, "stop"), check=False, timeout=600)
+                status, output = await self.src.run(deployer.control_command(inst, "stop"), check=False, timeout=600)
                 self.stopped = status == 0
+                if status:
+                    # There may no longer be a container to stop. Only copy if Docker positively
+                    # confirms that none exists or every container is inactive.
+                    code, states = await self.src.run(states_command(inst), check=False, timeout=120)
+                    if code or any(not re.fullmatch(r"[^\t]+\t(?:exited|created)\t-?\d+\t\d+", line)
+                                   for line in states.splitlines() if line.strip()):
+                        raise DeployError(
+                            f"Could not confirm that {inst.name} stopped on {self.source.name}. "
+                            f"Check its containers before migrating: {deployer._last_line(output, 'stop failed')}"
+                        )
+                    await self.say(f"Confirmed no containers of {inst.name} are running on {self.source.name}")
         else:
             await steps.skip("migrate_stop", f"{inst.name} was not running on {self.source.name}")
 

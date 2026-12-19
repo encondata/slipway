@@ -259,6 +259,10 @@
             const v = coerce(el);
             if (v !== "" && v !== null) item[el.dataset.f] = v;
           });
+          // An unchanged automatic port remains automatic when other instance fields are edited.
+          if (r.dataset?.autoPort && item.protocol === r.dataset.autoPort && !$$("input[data-f]", r).some(changed)) {
+            item.auto = true;
+          }
           return item;
         }).filter((item) => Object.keys(item).length > (rep.dataset.minKeys ? Number(rep.dataset.minKeys) - 1 : 0));
       }
@@ -289,6 +293,7 @@
     const submit = ev.submitter || $('[type="submit"]', form);
     let body;
     try { body = serialize(form); } catch (err) { return toast("Invalid input: " + err.message, "error"); }
+    if (form.dataset.previewForm !== undefined && !confirmImageVolumes(form)) return;
     omitUnchanged(form, body);
     if (form.dataset.vmSlotForm !== undefined) vmSlotBody(form, body); // Add a slot on a new VM (P5 §9.5)
     if (submit && submit.name) body[submit.name] = submit.value === "true" ? true : submit.value === "false" ? false : submit.value;
@@ -1666,6 +1671,10 @@
   async function loadBranches(repoSelect) {
     const target = $(repoSelect.dataset.branches);
     if (!target) return;
+    // Even selecting an empty option invalidates outstanding requests for this picker.
+    const request = (target._branchRequest || 0) + 1;
+    target._branchRequest = request;
+    target.title = "";
     const opt = repoSelect.selectedOptions[0];
     // An empty default means the repository's default branch can't be used: make the user pick one.
     const current = target.dataset.current || (opt && opt.dataset.default) || "";
@@ -1674,6 +1683,7 @@
     if (!repoSelect.value) return;
     try {
       const names = await api("GET", `/api/v1/repositories/${repoSelect.value}/branches`);
+      if (target._branchRequest !== request) return;
       if (current) {
         const list = names.includes(current) ? names : [current, ...names];
         target.innerHTML = list.map((n) => `<option ${n === current ? "selected" : ""}>${esc(n)}</option>`).join("");
@@ -1681,6 +1691,7 @@
         target.innerHTML = placeholder + names.map((n) => `<option>${esc(n)}</option>`).join("");
       }
     } catch (err) {
+      if (target._branchRequest !== request) return;
       target.title = err.message; // keep the default branch so the form still works
     }
     target.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1766,7 +1777,8 @@
         return to ? `${r.hostname} → ${to}` : r.hostname;
       });
       set("hostnames", app ? ["From slipway.yml", ...routes].join(", ") : routes.join(", ") || "None");
-      const volumes = (data.volumes || []).map((v) => (v.service ? `${v.service} ` : "") + `${v.source} → ${v.target}`);
+      const volumes = (data.volumes || []).map((v) => (compose ? `${v.service || "(missing service)"} ` : "") +
+        `${v.source || "(missing source)"} → ${v.target || "(missing target)"}`);
       set("volumes", app ? "Defined by the app" : compose ? (volumes.length ? `Compose file, with ${volumes.join(", ")}` : "Defined by compose file") : volumes.join(", ") || "None");
     };
     form.addEventListener("input", update);
@@ -2055,6 +2067,14 @@
     return kinds.length > 1 ? `${kinds.slice(0, -1).join(", ")} and ${kinds[kinds.length - 1]}` : kinds[0] || "";
   }
 
+  function confirmImageVolumes(form) {
+    if (!$('[name="build_source"][value="image"]:checked', form)) return true;
+    // An operator may intentionally share an existing volume. Only ask for newly typed names.
+    const names = $$('#vol-rep [data-f="source"]', form).filter(changed)
+      .map((el) => el.value.trim()).filter((v) => v && !v.startsWith("/"));
+    return !names.length || confirm(`Docker reuses any volume with the same name on this host. Use these names even if they already contain data?\n\n${names.join("\n")}`);
+  }
+
   function wireImageLookup(form, box) {
     const input = $('[name="image"]', box);
     const button = $("[data-image-lookup]", box);
@@ -2062,6 +2082,18 @@
     const nameField = $('[name="name"]', form);
     if (!input) return;
     const editing = (form.dataset.form || "").startsWith("PATCH");
+    // A fresh namespace per form keeps two instances separate even if both used the image's default
+    // name at lookup. Keep each suggestion stable during edits and disambiguate paths that slugify alike.
+    const volumeId = window.crypto ? randomSecret(16).toLowerCase() : Math.random().toString(36).slice(2);
+    const suggestions = new Map();
+    const suggestVolume = (target) => {
+      if (!suggestions.has(target)) {
+        const slug = (value) => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 50);
+        const name = slug(nameField ? nameField.value : "") || "app";
+        suggestions.set(target, `${name}-${slug(target) || "data"}-${volumeId}-${suggestions.size + 1}`);
+      }
+      return { source: suggestions.get(target), target };
+    };
     let nameTyped = Boolean(nameField && nameField.value.trim());
     if (nameField) nameField.addEventListener("input", (ev) => { if (ev.isTrusted) nameTyped = true; });
     input.addEventListener("change", () => {
@@ -2084,7 +2116,9 @@
         const row = $$(".repeater-row", rep).pop();
         Object.entries(values).forEach(([k, v]) => {
           const el = $(field(k), row);
-          if (el) el.value = v;
+          if (!el) return;
+          el.value = v;
+          if (repSel === "#vol-rep" && k === "source") el.defaultValue = v; // distinguish later manual names on submit
         });
       });
       rep.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2104,7 +2138,6 @@
         const ports = (info.ports || []).map((p) => `${p.container}/${p.protocol}`);
         const volumes = info.volumes || [];
         const env = Object.entries(info.env || {});
-        const slug = imageName(info.ref) || "app";
         out.innerHTML = `<div class="image-info stack" style="gap: 8px">
           <div><strong>${esc(info.title || info.ref)}</strong>${info.page_url ? ` <a href="${esc(info.page_url)}" target="_blank" rel="noopener">${esc(info.page_url.replace(/^https:\/\//, ""))}</a>` : ""}
             ${info.description ? `<div class="subtle">${esc(info.description)}</div>` : ""}</div>
@@ -2117,11 +2150,10 @@
         </div>`;
         const apply = $("[data-image-apply]", out);
         if (apply) apply.addEventListener("click", () => {
+          const rep = $("#vol-rep", form);
+          const mounted = new Set(rep ? $$('[data-f="target"]', rep).map((el) => el.value.trim()) : []);
           const n = addRows("#port-rep", (info.ports || []).map((p) => ({ host: p.container, container: p.container, protocol: p.protocol })))
-            + addRows("#vol-rep", volumes.map((v) => {
-              const part = v.replace(/\/+$/, "").split("/").filter(Boolean).pop() || "data";
-              return { source: `${slug}-${part}`.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").slice(0, 120), target: v };
-            }))
+            + addRows("#vol-rep", volumes.filter((v) => !mounted.has(v)).map(suggestVolume))
             // A variable already in the form keeps the value typed there.
             + addRows("#env-rep", env.filter(([k]) => !$$("#env-rep [data-k]", form).some((el) => el.value.trim() === k))
               .map(([k, v]) => ({ k, v })), (k) => `[data-${k}]`);

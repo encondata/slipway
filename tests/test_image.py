@@ -151,7 +151,27 @@ def test_requirements_esxi_is_installed_with_hashes_before_slipway():
     final = steps[max(i for i, s in enumerate(steps) if s.startswith("FROM ")):]
     esxi = final.index("RUN pip install --require-hashes --no-deps -r requirements-esxi.txt")
     assert final.index("COPY requirements-esxi.txt ./") < esxi
-    assert esxi < final.index("RUN pip install .")
+    runtime = final.index("RUN pip install --only-binary=:all: --no-deps -r requirements-linux.txt")
+    assert esxi < final.index("COPY requirements-linux.txt ./") < runtime
+    assert runtime < final.index("RUN pip install . --no-deps && pip check")
+
+
+def test_linux_runtime_pins_the_project_dependencies():
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    requirements = (REPO / "requirements-linux.txt").read_text().splitlines()
+    pins = {}
+    for line in requirements:
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==")
+        assert name == canonicalize_name(name) and name not in pins
+        assert version and "*" not in version
+        pins[name] = version
+    for dependency in pyproject()["project"]["dependencies"]:
+        req = Requirement(dependency)
+        assert pins[canonicalize_name(req.name)] in req.specifier
 
 
 # ------------------------------------------------------------------------- stop grace

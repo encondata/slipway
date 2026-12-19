@@ -63,10 +63,13 @@ COPY docker/terraformrc /etc/slipway/terraformrc
 COPY requirements-esxi.txt ./
 RUN pip install --require-hashes --no-deps -r requirements-esxi.txt
 
-# Dependencies first for better layer caching.
+# The same runtime wheels are available for amd64 and arm64. Keep package resolution
+# out of the image build so rebuilding a commit cannot silently upgrade the runtime.
+COPY requirements-linux.txt ./
+RUN pip install --only-binary=:all: --no-deps -r requirements-linux.txt
 COPY pyproject.toml README.md ./
 COPY slipway ./slipway
-RUN pip install .
+RUN pip install . --no-deps && pip check
 
 COPY alembic.ini ./
 COPY alembic ./alembic

@@ -454,7 +454,7 @@ textarea.input { height: auto; min-height: 110px; padding: 10px 12px; font-famil
 .repeater-row.env { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto; }
 .repeater-row.port { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 96px auto; }
 .repeater-row.volume { grid-template-columns: minmax(0, 1.2fr) auto minmax(0, 1fr) auto; }
-.repeater-row.port-override { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto minmax(0, 1fr) 96px auto; }
+.repeater-row.port-override { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto minmax(0, 1fr) 84px minmax(0, 1fr) auto; }
 .repeater-row.compose-volume { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr) auto minmax(0, 1fr) auto; }
 .repeater-row.route { grid-template-columns: minmax(0, 1.6fr) auto minmax(0, 1fr) minmax(0, 0.8fr) 130px auto; }
 .repeater .arrow { color: var(--text-muted); }

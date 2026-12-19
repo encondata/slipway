@@ -1,4 +1,54 @@
-# Release checklist: data safety and environments (PR #7)
+# Slipway release checklist
+
+## Before merging
+
+- [ ] Review [Verify Slipway](../.github/workflows/verify.yml). It runs pytest on Python 3.12 at
+  the minimum direct dependency versions and on 3.13 with the image pins. PostgreSQL 17 checks
+  use a disposable database. Never set `SLIPWAY_TEST_DATABASE_URL` to an installation database.
+  The fixtures drop tables.
+- [ ] For a dependency refresh, run Verify Slipway manually with **Generate a candidate Linux
+  dependency lock for review** selected and download `candidate-linux-requirements`. You can
+  also run `sh scripts/lock-linux.sh` locally with uv installed. Both compare amd64 and arm64
+  resolutions. Review the diff and submit `requirements-linux.txt` with any `pyproject.toml`
+  changes in a pull request so the full suite and both image builds use the new pins.
+  ESXi uses the separate `requirements-esxi.txt` hashes.
+- [ ] Require a single Alembic head and unique revision IDs. Test upgrades from both an empty
+  database and a restored copy of the previous release. Verify `alembic check` on each.
+- [ ] Build the production image and run `sh scripts/check-image.sh IMAGE linux/amd64` and the
+  equivalent arm64 check, each with the corresponding image. This starts a private PostgreSQL,
+  runs the normal entrypoint, checks health and the schema, then removes both containers.
+- [ ] On staging, try an interrupted server move and an instance migration where stopping the old
+  release fails. Confirm the old server stays paused while a second active copy is possible and
+  that a failed stop cannot lead to copying live data. Check the deployment log before retrying.
+
+## Revision 0016 and HackSpaceLabs branches
+
+Main's `0016` adds `instances.image`. The experimental SSO and Suite UI branches used the same
+ID for session columns. A database on that history needs a separate transition. Slipway stops
+before advancing it. Keep the original branch running, make a full backup and test on a copy.
+Do not stamp it as main's `0016`.
+
+For a return to main from the original SSO revision, use that branch's own migration code on
+the copy to downgrade to the common `0015`. This signs out OIDC sessions and removes the extra
+session columns. Then run main's upgrade and schema check. If later changes already ran on
+the incompatible database, restore the pre-switch backup first. Before integrating SSO, give
+its migration a new revision following the then-current main head and test both histories.
+Do not renumber shipped main migrations.
+
+## Before deploying
+
+- [ ] Back up PostgreSQL, the files directory, `.env` and any Compose override together. Verify
+  the backup is readable and store the encryption key separately. Review the target commit and
+  ensure no deployment or move is active.
+- [ ] Follow [Updates and recovery](updates.md). After startup, verify `/api/v1/health`, sign-in,
+  a representative deployment, a stored snapshot and the expected listening address. If startup
+  fails, check the rollback status before manually restoring a backup.
+
+---
+
+## Historical checklist for data safety and environments (PR #7)
+
+The following steps and revision numbers only apply to that historical release.
 
 This release takes Tower's Slipway from `main` (migration 0006) to `sirdar`: the app manifest (0007), data safety (0008) and environments (0009). The container applies migrations itself when it starts, so the database backup in step 2 is the way back.
 

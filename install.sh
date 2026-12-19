@@ -80,11 +80,21 @@ report() {
 # The compose file lives in the repository, so the code has to come first.
 if [ -d "$DIR/.git" ]; then
   say "Updating $DIR"
+  dirty=$(git -C "$DIR" status --porcelain --untracked-files=no) || die "Could not check for local changes in $DIR."
+  if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" >&2
+    die "The install folder has local changes to tracked files. Save them first. Put Compose settings in docker-compose.override.yml and try again."
+  fi
   # The clone tracks only the branch it was made from, so name where the fetched branch goes:
-  # then SLIPWAY_BRANCH can switch an existing install to another branch (and back).
-  git -C "$DIR" fetch --depth 1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" \
+  # then SLIPWAY_BRANCH can switch an existing install to another branch (and back). Keep the
+  # intervening commits so a shallow install can verify that the update is a fast-forward.
+  git -C "$DIR" fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" \
     || die "Could not fetch branch '$BRANCH' from $(git -C "$DIR" remote get-url origin)."
-  git -C "$DIR" checkout -q -f -B "$BRANCH" "origin/$BRANCH"
+  if git -C "$DIR" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    git -C "$DIR" merge-base --is-ancestor "refs/heads/$BRANCH" "refs/remotes/origin/$BRANCH" \
+      || die "Updating '$BRANCH' would discard local commits or rewrite its history. Reconcile the branches first."
+  fi
+  git -C "$DIR" checkout -q --no-overwrite-ignore -B "$BRANCH" "refs/remotes/origin/$BRANCH"
 else
   say "Cloning into $DIR"
   git clone --depth 1 --branch "$BRANCH" "$REPO" "$DIR"

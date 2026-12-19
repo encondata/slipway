@@ -587,10 +587,7 @@ async def _plan(db: AsyncSession, draft: Draft, declared: list[ports.Binding], r
                                      f"{draft.host.name}. {problem.rstrip('.')}.")
     for port, protocol, name in await deployer.reserved_ports(draft.host.id, draft.instance_id):
         host_ports.reserve(port, protocol, f"Slipway instance {name}")
-    overrides = {}
-    if draft.by_service:
-        overrides = {(o["service"], int(o["container"]), o.get("protocol") or "tcp"): int(o["host"])
-                     for o in draft.port_overrides}
+    overrides = ports.override_map(draft.port_overrides, declared) if draft.by_service else {}
     try:
         plan = ports.plan(declared, host_ports, overrides=overrides, auto=draft.auto_ports, host_name=draft.host.name)
     except ports.PortError as exc:
@@ -601,13 +598,13 @@ async def _plan(db: AsyncSession, draft: Draft, declared: list[ports.Binding], r
         # Hostnames still resolve to the declared ports, so their own problems show too.
         return [{"service": b.service, "container": b.container, "protocol": b.protocol, "host": b.host}
                 for b in declared]
-    moved = {w.key: why for w, _, why in plan.moved}
+    moved = {given: why for _, given, why in plan.moved}
     for d, b in zip(plan.declared, plan.bindings, strict=True):
         row = {"service": b.service, "container": b.container, "protocol": b.protocol, "declared": d.host,
                "host": b.host}
-        if b.key in moved:
-            row["moved"] = moved[b.key]
-            result.add(WARNING, "ports", f"Host port {d.describe()} is {moved[b.key]}: it will use {b.host} instead")
+        if b in moved:
+            row["moved"] = moved[b]
+            result.add(WARNING, "ports", f"Host port {d.describe()} is {moved[b]}: it will use {b.host} instead")
         result.ports.append(row)
     if not plan.moved:
         result.add(OK, "ports", f"{len(plan.bindings)} host port(s) free on {draft.host.name}"

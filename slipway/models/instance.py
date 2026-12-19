@@ -133,7 +133,8 @@ class Instance(UUIDPrimaryKey, Timestamps, Base):
     volumes: Mapped[list[dict[str, Any]]] = mapped_column(default=list)  # [{source, target}]
     # When a host port is taken at deploy time, use the next free one (else the deploy fails before it starts).
     auto_ports: Mapped[bool] = mapped_column(default=True, server_default=true())
-    # Compose mode: host ports to use instead of the compose file's, [{service, container, protocol, host, auto?}].
+    # Compose mode: host ports to use instead of the file's, [{service, container, protocol, host, auto?, declared?}].
+    # declared selects the original host port when several ports publish the same target.
     # Ports Slipway moved are stored here too (auto: true), so they stay the same on later deploys.
     port_overrides: Mapped[list[dict[str, Any]]] = mapped_column(default=list, server_default=text("'[]'"))
     # Host ports the last deployment published, [{service, container, protocol, host, host_ip?, declared?}].

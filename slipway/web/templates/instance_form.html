@@ -22,7 +22,7 @@
 {%- endmacro %}
 
 {% macro override_row(o=None) -%}
-<div class="repeater-row port-override">
+<div class="repeater-row port-override"{% if o and o.auto %} data-auto-port="{{ o.protocol or 'tcp' }}"{% endif %}>
   <input class="input mono" data-f="service" value="{{ o.service if o else '' }}" placeholder="service" aria-label="Compose service">
   <input class="input" data-f="host" type="number" min="1" max="65535" value="{{ o.host if o else '' }}" placeholder="Host port" aria-label="Host port">
   <span class="arrow">⟷</span>
@@ -30,6 +30,7 @@
   <select class="input" data-f="protocol" aria-label="Protocol">
     <option value="tcp">TCP</option><option value="udp" {{ 'selected' if o and o.protocol == 'udp' }}>UDP</option>
   </select>
+  <input class="input" data-f="declared" type="number" min="1" max="65535" value="{{ o.declared if o and o.declared else '' }}" placeholder="Original" aria-label="Original host port (optional)">
   <button class="icon-btn" type="button" data-remove-row title="Remove">{{ icon("trash", "i-sm") }}</button>
 </div>
 {%- endmacro %}
@@ -286,11 +287,11 @@
             <template>{{ override_row() }}</template>
           </div>
           <div><button class="btn btn-sm" type="button" data-add-row="#override-rep">{{ icon("plus", "i-sm") }} Add port override</button></div>
-          <span class="help">Publish a service's container port on a different host port without changing the compose file. If the compose file takes that port from a variable (<code>"${WEB_PORT:-8080}:80"</code>), Slipway sets the variable, so other values that use it follow. Container ports stay the same, so services still reach each other as before.</span>
+          <span class="help">Publish a service's container port on a different host port without changing the compose file. If several host ports publish the same container port, enter the original host port to identify the mapping to change. Otherwise leave <strong>Original</strong> empty. If the compose file takes that port from a variable (<code>"${WEB_PORT:-8080}:80"</code>), Slipway sets the variable, so other values that use it follow.</span>
         </div>
         <div class="field" data-show-when="build_source=compose">
           <span class="label-text">Extra volumes <span class="subtle">(optional)</span></span>
-          <div class="repeater" id="compose-vol-rep" data-repeater="volumes" data-min-keys="3">
+          <div class="repeater" id="compose-vol-rep" data-repeater="volumes">
             {% for vol in (instance.volumes if editing and instance.build_source == "compose" else []) %}{{ compose_volume_row(vol) }}{% endfor %}
             <template>{{ compose_volume_row() }}</template>
           </div>
