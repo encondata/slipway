@@ -7,6 +7,7 @@ Built on the reviewers' reproducers: the same fake hosts and the real deployer a
 from __future__ import annotations
 
 import argparse
+import asyncio
 
 import pytest
 from sqlalchemy import text
@@ -331,12 +332,14 @@ async def test_unreadable_variables_of_a_member_point_at_the_environment(multi, 
         assert "re-enter them in the environment's settings" in dep.error
 
 
-def test_rotate_encryption_key_says_how_an_environment_gets_its_secrets_back(monkeypatch, capsys):
+async def test_rotate_encryption_key_says_how_an_environment_gets_its_secrets_back(monkeypatch, capsys):
     async def done(action, args):
         return 0, ["environments.app_secrets (id 1)"], []
 
     monkeypatch.setattr(cli, "_with_db", done)
-    cli.rotate_encryption_key(argparse.Namespace(clear_unreadable=True))
+    # The CLI uses asyncio.run(), which clears the calling thread's current loop on exit.
+    args = argparse.Namespace(clear_unreadable=True)
+    await asyncio.to_thread(cli.rotate_encryption_key, args)
     out = capsys.readouterr().out
     assert "until each secret is set as a variable" in out and "of the environment (its old value)" in out
     assert "the next deploy in it then keeps them as its secrets" in out
@@ -345,5 +348,5 @@ def test_rotate_encryption_key_says_how_an_environment_gets_its_secrets_back(mon
         return 0, ["instances.app_secrets (id 1)"], []
 
     monkeypatch.setattr(cli, "_with_db", instance_only)
-    cli.rotate_encryption_key(argparse.Namespace(clear_unreadable=True))
+    await asyncio.to_thread(cli.rotate_encryption_key, args)
     assert "Environments listed here" not in capsys.readouterr().out

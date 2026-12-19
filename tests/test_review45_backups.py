@@ -289,14 +289,16 @@ async def test_f30_a_backup_with_no_recorded_size_is_refused_before_anything_is_
 
 
 def _routes(app) -> list[tuple[str, set[str], object]]:
-    from fastapi.routing import _IncludedRouter
+    from fastapi import routing
     from starlette.routing import Mount, Route, WebSocketRoute
 
+    # Older FastAPI versions flatten included routers directly into the route list.
+    included_router = getattr(routing, "_IncludedRouter", ())
     found: list[tuple[str, set[str], object]] = []
 
     def walk(routes, prefix: str) -> None:
         for route in routes:
-            if isinstance(route, _IncludedRouter):
+            if isinstance(route, included_router):
                 walk(route.original_router.routes, prefix + route.include_context.prefix)
             elif isinstance(route, Mount):
                 found.append((prefix + route.path, {"MOUNT"}, route.app))
