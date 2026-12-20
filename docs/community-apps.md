@@ -22,7 +22,9 @@ Slipway can run apps other people publish, two ways:
   takes `nginx:1.27`, `linuxserver/jellyfin`, `lscr.io/linuxserver/jellyfin:latest`, `ghcr.io/owner/app:v2`,
   `name@sha256:…` or a `hub.docker.com` page. **Look up** reads the image's exposed ports, volumes and default
   variables from the registry and can fill in the port and volume mappings (check the host ports and volume names
-  before deploying). API: `POST /api/v1/instances` with `"build_source": "image"`, `"image": "..."` and no
+  before deploying). Each form suggests separate named volumes for its instance and keeps any mounts you
+  already entered for those paths. Saved names stay the same on later deploys. To reuse data on this host,
+  enter the existing volume name and confirm it when saving. API: `POST /api/v1/instances` with `"build_source": "image"`, `"image": "..."` and no
   `repository_id`; `GET /api/v1/images/inspect?ref=...` returns what the form shows.
 
 ## How an image is deployed

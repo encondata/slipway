@@ -142,6 +142,29 @@ def test_compose_changes_without_changes():
     assert ports.compose_changes(p, CONFIG) == ({}, None)
 
 
+def test_remapping_one_publication_leaves_unpublished_and_dynamic_entries_alone():
+    config = {"services": {"web": {"ports": [
+        {"target": 80, "published": "8080"}, {"target": 80, "published": "9090"},
+        {"target": 80}, {"target": 80, "published": "7000-7010"},
+    ]}}}
+    declared = ports.compose_bindings(config)
+    with pytest.raises(ports.PortError, match="original host port"):
+        ports.plan(declared, _host(), overrides={("web", 80, "tcp"): 8089}, auto=False, host_name="h")
+    manual = {"service": "web", "container": 80, "declared": 8080, "host": 8089}
+    plan = ports.plan(declared, _host({(9090, "tcp"): "another app"}), overrides=ports.override_map([manual], declared),
+                      auto=True, host_name="h")
+    saved = ports.merge_overrides([manual], plan)
+    assert saved == [manual, {"service": "web", "container": 80, "declared": 9090, "protocol": "tcp",
+                              "host": 9091, "auto": True}]
+    _, override = ports.compose_changes(plan, config)
+    for applied in (ports.load_compose_yaml(override), json.loads(ports.resolved_with_ports(config, plan))):
+        assert [p.get("published") for p in applied["services"]["web"]["ports"]] == ["8089", "9091", None, "7000-7010"]
+    # Reordering the file does not swap the remembered mappings when the next deploy sees the ports free.
+    again = ports.plan(declared[::-1], _host(), overrides=ports.override_map(saved, declared), auto=True, host_name="h")
+    assert [b.host for b in again.bindings] == [9091, 8089]
+    assert ports.merge_overrides(saved, again) == saved
+
+
 # ------------------------------------------------------- with the real Docker Compose
 
 
@@ -238,6 +261,39 @@ async def test_compose_deploy_moves_a_taken_port_and_keeps_it():
     assert {"service": "db", "container": 7000, "protocol": "tcp", "host": 6002, "declared": 6000} in inst.published_ports
     # No secret from the compose configuration reaches the log.
     assert "SECRET" not in dep.log
+
+
+@pytest.mark.parametrize("old_compose", [False, True])
+async def test_duplicate_targets_keep_both_bindings_across_deploys(old_compose):
+    config = {"services": {"web": {"image": "nginx", "ports": [
+        {"target": 80, "published": "8080"}, {"target": 80, "published": "9090"},
+    ]}}}
+
+    def resolved(remote, command):
+        if "compose.resolved.json" in command:
+            return remote.files["/opt/slipway/web-prod/shared/compose.resolved.json"]
+        if "compose.ports.yml" in command and not old_compose:
+            return json.dumps(ports.load_compose_yaml(remote.files["/opt/slipway/web-prod/shared/compose.ports.yml"]))
+        return json.dumps(config)
+
+    legacy = {"service": "web", "container": 80, "protocol": "tcp", "host": 8081, "auto": True}
+    dep_id = await _compose_seed(port_overrides=[legacy] if old_compose else [])
+    for scan in ("proc tcp 00000000:1F90", ""):  # 8080 taken on the first deploy, free on the next
+        if not scan:
+            async with get_sessionmaker()() as db:
+                first = await db.get(Deployment, dep_id)
+                second = Deployment(instance_id=first.instance_id, branch="main", triggered_by_id=first.triggered_by_id)
+                db.add(second)
+                await db.commit()
+                dep_id = second.id
+        remote = FakeRemote(responses={" config --format json": resolved, "/proc/net": scan})
+        await deployer.run_deployment(dep_id, connect=_connect(remote), github=FakeGitHub)
+        dep = await _get(Deployment, dep_id)
+        assert dep.status == "succeeded", dep.log
+        assert [p["host"] for p in dep.instance.published_ports] == [8081, 9090]
+        assert dep.instance.port_overrides == [{"service": "web", "container": 80, "protocol": "tcp",
+                                                 "declared": 8080, "host": 8081, "auto": True}]
+        assert any("compose.resolved.json" in c and " up -d" in c for c in remote.commands) == old_compose
 
 
 async def test_compose_deploy_sets_the_port_variable():
@@ -429,3 +485,34 @@ async def test_api_stores_port_settings(admin_client):
     assert r.status_code == 422
     r = await admin_client.patch(f"/api/v1/instances/{inst_id}", json={"port_overrides": [{**override, "service": "bad name"}]})
     assert r.status_code == 422
+
+
+async def test_edit_form_preserves_original_ports_and_marks_only_untouched_rows_automatic(admin_client, tmp_path):
+    from tests.test_compose_volumes import _repo_and_host
+    from tests.test_final_ui import _form_tree
+    from tests.test_review_web import run_js
+
+    repo_id, host_id = await _repo_and_host()
+    saved = [{"service": "web", "container": 80, "protocol": "tcp", "declared": p, "host": p + 1, "auto": True}
+             for p in (8080, 9090)]
+    created = await admin_client.post("/api/v1/instances", json={
+        "name": "app", "repository_id": repo_id, "host_id": host_id, "branch": "main",
+        "build_source": "compose", "deploy": False, "port_overrides": saved,
+    })
+    assert created.status_code == 201, created.text
+    iid = created.json()["id"]
+    page = (await admin_client.get(f"/instances/{iid}/edit")).text
+    result = run_js(tmp_path, "const tree = " + json.dumps(_form_tree(page)) + ";\n" + """
+function build(n) { return typeof n === "string" ? n : h(n.tag, n.attrs, n.children.map(build)); }
+const form = build(tree);
+document.body.appendChild(form);
+document.dispatchEvent(new Event("DOMContentLoaded"));
+await settle();
+const before = window.slipway.serialize(form).port_overrides;
+form.querySelector("#override-rep").querySelector('[data-f="host"]').value = "8181";
+done({ before, after: window.slipway.serialize(form).port_overrides });
+""")
+    assert result["before"] == saved
+    r = await admin_client.patch(f"/api/v1/instances/{iid}", json={"port_overrides": result["after"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["port_overrides"] == [{**saved[0], "host": 8181, "auto": False}, saved[1]]

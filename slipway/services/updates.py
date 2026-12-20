@@ -54,7 +54,10 @@ MAX_BRANCHES = 200
 MAX_COMMITS = 100
 MAX_STATUS_BYTES = 64 * 1024
 LOG_TAIL_BYTES = 64 * 1024
-PRIVILEGED_FILES = ("docker-compose.yml", "Dockerfile", ".dockerignore", "install.sh", "slipway/updates/upgrade.sh")
+PRIVILEGED_FILES = (
+    "docker-compose.yml", "Dockerfile", ".dockerignore", "install.sh", "slipway/updates/upgrade.sh",
+    "pyproject.toml", "requirements-linux.txt", "requirements-esxi.txt",
+)
 
 # Statuses the script writes, plus two of Slipway's own: ``interrupted`` (the script died without finishing)
 # and ``unknown`` (the status file is missing or doesn't validate).

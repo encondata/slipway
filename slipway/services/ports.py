@@ -52,6 +52,10 @@ class PortError(RuntimeError):
     pass
 
 
+type Target = tuple[str | None, int, str]
+type OverrideKey = Target | tuple[str | None, int, str, int]
+
+
 @dataclass(frozen=True)
 class Binding:
     """One published port: host port ``host`` on the host goes to ``container`` in ``service``."""
@@ -64,8 +68,13 @@ class Binding:
     var: str | None = None  # compose variable that sets the host port, when it is just ``${VAR}``
 
     @property
-    def key(self) -> tuple[str | None, int, str]:
+    def key(self) -> Target:
         return (self.service, self.container, self.protocol)
+
+    @property
+    def publication(self) -> tuple[str | None, int, str, int]:
+        """The same target may be published on several host ports."""
+        return (*self.key, self.host)
 
     def describe(self) -> str:
         where = f"{self.service} " if self.service else ""
@@ -330,29 +339,101 @@ class PortPlan:
         """(declared, final) for each binding whose host port is not the declared one."""
         return [(a, b) for a, b in zip(self.declared, self.bindings, strict=True) if a.host != b.host]
 
+    def mismatch(self, applied: list[Binding], host_name: str) -> str | None:
+        """Verify Compose applied every planned binding before starting the release."""
+        def items(rows: list[Binding]) -> list[tuple[str, int, str, str, int]]:
+            return sorted((b.service or "", b.container, b.protocol, b.host_ip, b.host) for b in rows)
+
+        def describe(rows: set[tuple[str, int, str, str, int]]) -> str:
+            return ", ".join(f"{s} {h}->{c}/{p}" for s, c, p, _, h in sorted(rows)) or "none"
+
+        want, got = items(self.bindings), items(applied)
+        if want == got:
+            return None
+        return (
+            f"Docker Compose on {host_name} did not apply the new host ports "
+            f"(expected {describe(set(want) - set(got))}; got {describe(set(got) - set(want))}); nothing was started"
+        )
+
+
+def _override_key(row: dict[str, Any]) -> OverrideKey:
+    key = (row["service"], int(row["container"]), row.get("protocol") or "tcp")
+    return key if row.get("declared") is None else (*key, int(row["declared"]))
+
+
+def _multiple_publications(declared: list[Binding]) -> set[Target]:
+    """Targets that need an original host port to distinguish their mappings."""
+    published: dict[Target, set[int]] = {}
+    for b in declared:
+        published.setdefault(b.key, set()).add(b.host)
+    return {key for key, hosts in published.items() if len(hosts) > 1}
+
+
+def _applicable(rows: list[dict[str, Any]], multiple: set[Target]) -> dict[OverrideKey, dict[str, Any]]:
+    # Older deployments saved one automatic override for all publications before failing their
+    # Compose check. Replan that ambiguous choice, but never silently discard a user's override.
+    result = {}
+    for row in rows:
+        key = _override_key(row)
+        if key not in multiple or not row.get("auto"):
+            result[key] = row
+    return result
+
+
+def override_map(rows: list[dict[str, Any]], declared: list[Binding]) -> dict[OverrideKey, int]:
+    """Use the same selectors in deployment and preflight."""
+    current = _applicable(rows, _multiple_publications(declared))
+    return {key: int(row["host"]) for key, row in current.items()}
+
+
+def merge_overrides(current: list[dict[str, Any]], plan_: PortPlan) -> list[dict[str, Any]]:
+    """Remember auto-assigned host ports without overwriting a different publication of the same target."""
+    multiple = _multiple_publications(plan_.declared)
+    merged = _applicable(current, multiple)
+    scoped = multiple | {key[:3] for key in merged if len(key) == 4}
+    moved = {given for _, given, _ in plan_.moved}
+    for old, new in zip(plan_.declared, plan_.bindings, strict=True):
+        if new not in moved:
+            continue
+        row = {"service": old.service, "container": old.container, "protocol": old.protocol,
+               "host": new.host, "auto": True}
+        if old.key in scoped:
+            row["declared"] = old.host
+        merged[_override_key(row)] = row
+    return list(merged.values())
+
 
 def plan(
     declared: list[Binding],
     host_ports: HostPorts,
     *,
-    overrides: dict[tuple[str | None, int, str], int] | None = None,
+    overrides: dict[OverrideKey, int] | None = None,
     auto: bool,
     host_name: str,
 ) -> PortPlan:
     """Choose a host port for each binding; raise PortError on a clash ``auto`` may not fix."""
     overrides = overrides or {}
+    for key in _multiple_publications(declared):
+        if key in overrides:
+            service, target, protocol = key
+            raise PortError(f"{service} publishes container port {target}/{protocol} more than once. "
+                            "Specify the original host port in its override.")
+
+    def requested(b: Binding) -> int:
+        return overrides.get(b.publication, overrides.get(b.key, b.host))
+
     # Ports this instance's own mappings ask for: a moved port skips them rather than taking one
     # a later mapping needs (6000-6001 with 6000 taken moves 6000 to 6002, not 6001).
-    wanted_ports = {(overrides.get(b.key, b.host), b.protocol) for b in declared}
+    wanted_ports = {(requested(b), b.protocol) for b in declared}
     assigned: dict[tuple[int, str], Binding] = {}
     final: list[Binding] = []
     moved: list[tuple[Binding, Binding, str]] = []
     for b in declared:
-        wanted = replace(b, host=overrides.get(b.key, b.host))
+        wanted = replace(b, host=requested(b))
 
         def user_of(port: int, protocol: str = b.protocol, b: Binding = b) -> str | None:
             other = assigned.get((port, protocol))
-            if other is not None and other.key != b.key:
+            if other is not None and other.publication != b.publication:
                 return f"{other.service or 'another mapping'} of this instance"
             return host_ports.user(port, protocol)
 
@@ -371,12 +452,30 @@ def plan(
                 raise PortError(f"No free host port above {wanted.host}/{b.protocol} on {host_name}")
             given = replace(wanted, host=port)
             moved.append((wanted, given, f"used by {used_by}"))
-        assigned.setdefault((given.host, given.protocol), given)
+        assigned.setdefault((given.host, given.protocol), b)
         final.append(given)
     return PortPlan(declared=list(declared), bindings=final, moved=moved)
 
 
 # --------------------------------------------------------------- passing it back
+
+
+def _remap_ports(config: dict[str, Any], plan_: PortPlan) -> dict[str, Any]:
+    """Rewrite only the exact published mappings that changed, preserving order and unpublished entries."""
+    changed = {(*old.publication, old.host_ip): new.host for old, new in plan_.changed}
+    out = json.loads(json.dumps(config))
+    for name, svc in (out.get("services") or {}).items():
+        for entry in (svc or {}).get("ports") or []:
+            if not isinstance(entry, dict):
+                continue
+            published = str(entry.get("published") or "")
+            if not published.isdigit():
+                continue
+            key = (name, entry.get("target"), entry.get("protocol") or "tcp", int(published),
+                   str(entry.get("host_ip") or ""))
+            if key in changed:
+                entry["published"] = str(changed[key])
+    return out
 
 
 def compose_changes(
@@ -409,17 +508,12 @@ def compose_changes(
     if not literal:
         return variables, None
 
-    final = {(b.service, b.container, b.protocol, b.host_ip): b.host for b in plan_.bindings}
     lines = ["# Written by Slipway: host ports moved because they were in use or overridden.", "services:"]
-    services = config.get("services") or {}
+    services = _remap_ports(config, plan_).get("services") or {}
     for name in sorted(n for n in literal if n):
         lines.append(f"  {json.dumps(name)}:")
         lines.append("    ports: !override")
-        for p in (services.get(name) or {}).get("ports") or []:
-            entry = dict(p)
-            key = (name, entry.get("target"), entry.get("protocol") or "tcp", str(entry.get("host_ip") or ""))
-            if key in final:
-                entry["published"] = str(final[key])
+        for entry in (services.get(name) or {}).get("ports") or []:
             lines.append(f"      - {json.dumps(entry, sort_keys=True)}")
     return variables, "\n".join(lines) + "\n"
 
@@ -430,14 +524,7 @@ def resolved_with_ports(config: dict[str, Any], plan_: PortPlan) -> str:
     Used whole as the compose file where Compose ignores ``!override``. Compose prints ``$`` in
     values as ``$$``, so reading it back gives the same values.
     """
-    final = {(b.service, b.container, b.protocol, b.host_ip): b.host for b in plan_.bindings}
-    out = json.loads(json.dumps(config))
-    for name, svc in (out.get("services") or {}).items():
-        for p in (svc or {}).get("ports") or []:
-            key = (name, p.get("target"), p.get("protocol") or "tcp", str(p.get("host_ip") or ""))
-            if isinstance(p, dict) and key in final:
-                p["published"] = str(final[key])
-    return json.dumps(out, indent=1, sort_keys=True) + "\n"
+    return json.dumps(_remap_ports(config, plan_), indent=1, sort_keys=True) + "\n"
 
 
 def binding_rows(plan_: PortPlan) -> list[dict[str, Any]]:

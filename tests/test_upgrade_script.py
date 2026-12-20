@@ -86,7 +86,7 @@ if [ "$1" = compose ]; then
       if ctl chmod_dump_on_up; then chmod 644 .slipway-updates/*-before.dump; fi
       ;;
     "exec -T slipway python -c "*)
-      if ctl hang_probe; then sleep 3600; fi
+      while ctl hang_probe; do sleep 0.2; done
       if [ -f "$F/kill_on_probe" ]; then
         n=$(($(cat "$F/kill_on_probe") - 1)); echo "$n" > "$F/kill_on_probe"
         [ "$n" = 0 ] && kill_script
@@ -692,6 +692,8 @@ MOUNTED = COMPOSE + "        volumes:\n          - ${SLIPWAY_DATA_DIR:-./data}/f
 
 
 def _target_with_the_mount(rig: Rig) -> str:
+    # Exercise the fallback even when pytest runs as root inside a container.
+    _write_exec(rig.bin / "chown", "#!/bin/sh\nexit 1\n")
     (rig.src / "docker-compose.yml").write_text(MOUNTED)
     c3 = rig.commit("mount the snapshot folder")
     git(rig.src, "push", "-q", "origin", "main")
@@ -704,7 +706,7 @@ def test_snapshot_folder_is_made_for_slipway(rig: Rig):
     assert r.returncode == 0, rig.log
     files = rig.dir / "data" / "files"
     assert files.is_dir() and stat.S_IMODE(files.stat().st_mode) == 0o700
-    # Not root here, so chown fails and a throwaway db container does it, after the build and before the stop.
+    # After the failed chown, a throwaway db container takes over after the build and before the stop.
     assert (rig.fake / "files_given").read_text().strip() == str(files)
     calls = rig.calls
     run = rig.index("compose run --rm --no-deps --user root -v ")
@@ -964,6 +966,53 @@ def test_install_sh_exports_the_stamp_before_building():
     assert "SLIPWAY_BUILT_AT=" in text[export:text.index("docker compose up -d --build")]
 
 
+def _run_installer(rig: Rig, branch: str = "main") -> subprocess.CompletedProcess:
+    # Stop at the first image pull, after the real Git commands, before touching any data.
+    _write_exec(rig.bin / "docker", """#!/bin/sh
+case "$*" in
+  "compose version"|info) exit 0 ;;
+  "compose pull db") exit 42 ;;
+  *) exit 1 ;;
+esac
+""")
+    (rig.dir / ".env").write_text("SLIPWAY_ENV=test\n")
+    return subprocess.run(["bash", str(ROOT / "install.sh")], cwd=rig.tmp, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=30,
+                          env={**rig.env(), "SLIPWAY_DIR": str(rig.dir), "SLIPWAY_BRANCH": branch})
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_installer_keeps_local_compose_edits(rig: Rig, staged: bool):
+    compose = rig.dir / "docker-compose.yml"
+    edited = COMPOSE + "# local binding\n"
+    compose.write_text(edited)
+    if staged:
+        git(rig.dir, "add", compose.name)
+    result = _run_installer(rig)
+    assert result.returncode == 1 and "docker-compose.override.yml" in result.stderr
+    assert rig.head() == rig.c1 and compose.read_text() == edited
+
+
+def test_installer_refuses_to_discard_local_commits(rig: Rig):
+    (rig.dir / "README.md").write_text("local commit\n")
+    before = rig.commit("local", cwd=rig.dir)
+    result = _run_installer(rig)
+    assert result.returncode == 1 and "local commits" in result.stderr
+    assert rig.head() == before
+
+
+def test_installer_updates_a_shallow_clone_and_switches_branches(tmp_path):
+    rig = Rig(tmp_path, shallow=True)
+    override = rig.dir / "docker-compose.override.yml"
+    override.write_text("services: {}\n")
+    git(rig.src, "push", "origin", "HEAD:refs/heads/other")
+    for branch in ("main", "other", "main"):
+        result = _run_installer(rig, branch)
+        assert result.returncode == 42, result.stderr
+        assert rig.head() == rig.c2 and rig.branch() == branch
+        assert override.read_text() == "services: {}\n"
+
+
 def test_state_folder_is_ignored():
     assert ".slipway-updates/" in (ROOT / ".gitignore").read_text().splitlines()
     assert ".slipway-updates/" in (ROOT / ".dockerignore").read_text().splitlines()
@@ -1089,7 +1138,8 @@ def test_a_hung_health_probe_times_out(rig: Rig):
     try:
         r = rig.run(timeout=60, SLIPWAY_UPGRADE_PROBE_TIMEOUT="1")
     finally:
-        subprocess.run(["pkill", "-f", "sleep 3600"], check=False)
+        # Release only this test's fake probe, including any child left behind by timeout.
+        (rig.fake / "hang_probe").unlink(missing_ok=True)
     s = rig.status
     assert s["status"] == "rollback_failed" and r.returncode == 3  # the old version's probes hang too
     assert s["failed_step"] == "health"

@@ -212,6 +212,21 @@ async def test_preflight_stops_on_a_taken_port_without_auto_ports(admin_client, 
     assert any(c["level"] == "error" and "already used by container other-app" in c["text"] for c in out["checks"])
 
 
+async def test_preflight_marks_only_the_moved_publication_and_respects_scoped_overrides(admin_client, monkeypatch):
+    compose = 'services: {web: {image: nginx, ports: ["8080:80", "9090:80"]}}'
+    repo_id, host_id = await _setup(admin_client, monkeypatch, {"docker-compose.yml": compose}, scan=SCAN)
+    body = _body(repo_id, host_id)
+    url = "/api/v1/instances/preflight"
+    out = (await admin_client.post(url, json=body)).json()
+    assert [(p["host"], "moved" in p) for p in out["ports"]] == [(8081, True), (9090, False)]
+    body["port_overrides"] = [{"service": "web", "container": 80, "declared": port, "host": port + 2}
+                              for port in (8080, 9090)]
+    out = (await admin_client.post(url, json=body)).json()
+    assert out["ok"] and [p["host"] for p in out["ports"]] == [8082, 9092]
+    del body["port_overrides"][1]["declared"]
+    assert (await admin_client.post(url, json=body)).status_code == 422
+
+
 async def test_preflight_without_a_pinned_host_still_checks_slipway_ports(admin_client, monkeypatch):
     repo_id, host_id = await _setup(admin_client, monkeypatch, {"docker-compose.yml": COMPOSE}, pinned=False)
     out = (await admin_client.post("/api/v1/instances/preflight", json=_body(

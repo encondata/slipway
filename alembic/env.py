@@ -5,6 +5,8 @@ from logging.config import fileConfig
 from typing import Literal
 
 from alembic import context
+from alembic.migration import MigrationContext
+from sqlalchemy import inspect
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.types import TypeDecorator
@@ -38,6 +40,17 @@ def run_migrations_offline() -> None:
 
 
 def _run(connection: Connection) -> None:
+    # The unmerged HackSpaceLabs branch used 0016 for sessions. Advancing its
+    # version as if it had image instances leaves a database this app cannot use.
+    with connection.begin():
+        heads = MigrationContext.configure(connection).get_current_heads()
+        if set(heads) & {"0016", "0017", "0018", "0019"}:
+            columns = inspect(connection).get_columns("instances")
+            if not any(c["name"] == "image" for c in columns):
+                raise RuntimeError(
+                    "Incompatible revision 0016: instances.image is missing. Check for a HackSpaceLabs "
+                    "branch database and follow docs/release-checklist.md before upgrading."
+                )
     context.configure(
         connection=connection,
         target_metadata=target_metadata,

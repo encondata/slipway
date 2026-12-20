@@ -1,13 +1,16 @@
 """Moving Slipway itself to another host (slipway/services/self_move.py).
 
-Both hosts are fakes that answer the commands the move sends; nothing real is touched.
+Both hosts are fakes. Command tests use only temporary files and a local Git origin.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
+import shutil
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
 
@@ -298,7 +301,8 @@ async def test_a_failed_start_removes_the_new_copy_and_carries_on(admin_client, 
     assert state["step"] == "start" and "start" not in state["done"]
     assert any("alembic: boom" in line for line in state["log"])
     target = "\n".join(hosts.target.commands)
-    assert "docker compose down --remove-orphans" in target and "find /r -mindepth 1 -delete" in target
+    assert "docker compose down --remove-orphans" in target and "rm -rf -- data/postgres data/files" in target
+    assert "find /r -mindepth 1 -delete" not in target
     assert f"rmdir -- {HOME}/slipway-server" in target  # the move made the folder, so it goes too
     assert not any("docker compose stop" in c for c in hosts.source.commands)
     assert self_move.frozen() is None
@@ -316,9 +320,70 @@ async def test_a_failed_copy_unfreezes_and_keeps_an_empty_folder(admin_client, h
     state = await _move_state()
     assert state["status"] == "failed" and state["step"] == "database"
     target = "\n".join(hosts.target.commands)
-    assert "find /r -mindepth 1 -delete" in target and "rmdir" not in target
+    assert "git rm -qr -- ." in target and f"rmdir -- {HOME}/slipway-server" not in target
     assert "docker compose up -d --no-build slipway" not in target
     assert self_move.frozen() is None
+
+
+async def test_refused_clone_never_cleans_the_destination(admin_client, hosts):
+    _, ubuntu = await _setup()
+    hosts.target.answer("git clone", 128, "fatal: destination path already exists and is not an empty directory")
+    resp = await admin_client.post("/api/v1/updates/move", json={"host_id": str(ubuntu.id)})
+    assert resp.status_code == 202
+    await _wait_for_move()
+    assert (await _move_state())["status"] == "failed"
+    assert "git clone" in hosts.target.commands[-1]  # no teardown, removal, or writes
+    assert self_move.frozen() is None
+
+
+@pytest.mark.parametrize("failure", ["launch", "health", "down", "still_running"])
+async def test_unconfirmed_shutdown_holds_the_source_across_restarts(admin_client, hosts, monkeypatch, failure):
+    _, ubuntu = await _setup()
+    run = hosts.target.run
+    launched = False
+
+    async def simulate(command, **kwargs):
+        nonlocal launched
+        if launched and failure == "health":
+            raise ssh.SSHError("Lost connection")
+        if "docker compose up -d --no-build slipway" in command:
+            launched = True
+            if failure == "launch":
+                raise ssh.SSHError("Timed out waiting for compose up")
+        return await run(command, **kwargs)
+
+    monkeypatch.setattr(hosts.target, "run", simulate)
+    hosts.target.answer("docker inspect --format", 0, "unhealthy 3 restarting")
+    if failure == "down":
+        hosts.target.answer("docker compose down", 1, "could not stop target")
+    if failure == "still_running":
+        hosts.target.answer("remaining=$(docker ps", 1, "container still running")
+    resp = await admin_client.post("/api/v1/updates/move", json={"host_id": str(ubuntu.id)})
+    assert resp.status_code == 202
+    await _wait_for_move()
+    state = await _move_state()
+    assert launched and state["status"] == "interrupted" and state["hold"]
+    assert self_move.frozen() and not any("git rm" in cmd for cmd in hosts.target.commands)
+    if failure == "launch":
+        assert not any("docker compose down" in cmd for cmd in hosts.target.commands)
+    self_move._frozen_reason = None
+    await self_move.recover()
+    assert self_move.frozen()
+    assert (await admin_client.post("/api/v1/tokens", json={"name": "blocked"})).status_code == 503
+    assert (await admin_client.post("/api/v1/updates/move/release")).status_code == 200
+    assert self_move.frozen() is None
+
+
+async def test_confirmed_shutdown_unfreezes_even_if_files_remain(admin_client, hosts):
+    _, ubuntu = await _setup()
+    hosts.target.answer("docker inspect --format", 0, "unhealthy 3 restarting")
+    hosts.target.answer("git rm -qr", 1, "directory not empty")
+    resp = await admin_client.post("/api/v1/updates/move", json={"host_id": str(ubuntu.id)})
+    assert resp.status_code == 202
+    await _wait_for_move()
+    state = await _move_state()
+    assert state["status"] == "failed" and self_move.frozen() is None
+    assert any("directory not empty" in line for line in state["log"])
 
 
 async def test_jobs_are_refused_while_moving(hosts):
@@ -408,11 +473,66 @@ def test_settings_sql_dollar_quotes_values():
 
 def test_commands_quote_paths():
     odd = "/home/deploy/my slipway"
-    assert "'/home/deploy/my slipway'" in self_move.undo_command(odd, keep_folder=False)
-    assert "rmdir" not in self_move.undo_command(odd, keep_folder=True)
+    assert "'/home/deploy/my slipway'" in self_move.undo_command(odd, "move", keep_folder=False, override=False)
+    assert "cd / && rmdir" not in self_move.undo_command(odd, "move", keep_folder=True, override=True)
     assert "sleep 20; docker compose stop" in self_move.stop_later_command(odd)
     read, write = self_move.files_copy_commands("/data/files", odd + "/data/files")
     assert ":/s:ro" in read and "'/home/deploy/my slipway/data/files:/d'" in write
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("existing", [True, False])
+async def test_claim_and_cleanup_preserve_unrelated_files(tmp_path, hosts, existing):
+    _, ubuntu = await _setup()
+    folder = tmp_path / "a user's folder"
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull}
+
+    def shell(command):
+        return subprocess.run(["/bin/sh", "-c", command], env=env, cwd=origin, capture_output=True, timeout=10)
+
+    assert shell("git init -q && echo repo > tracked && git add tracked && "
+                 "git -c user.name=Test -c user.email=test@example.org commit -qm test").returncode == 0
+    if existing:
+        hosts.target.answer("command -v git", 0, "git=1\ndocker=1\ncompose=1\ndir=empty\nwritable=1\ngithub=1")
+    async with get_sessionmaker()() as db:
+        plan = await self_move.plan(db, host_id=ubuntu.id, target_dir=str(folder))
+    plan.origin = str(origin)
+    clone = self_move.clone_command(plan, "mine")
+    folder.mkdir()
+    foreign = folder / "other"
+    foreign.write_text("preserve")
+    assert shell(clone).returncode != 0 and foreign.read_text() == "preserve"
+    foreign.unlink()
+    if not existing:
+        assert shell(clone).returncode != 0  # even an empty folder that appeared after preflight
+        folder.rmdir()
+    assert shell(clone).returncode == 0
+    foreign.write_text("preserve")
+    assert shell(self_move.undo_command(str(folder), "different", keep_folder=True, override=False)).returncode != 0
+    assert (folder / "tracked").read_text().strip() == "repo"
+    assert shell(self_move.undo_command(str(folder), "mine", keep_folder=True, override=False)).returncode == 0
+    assert list(folder.iterdir()) == [foreign] and foreign.read_text() == "preserve"
+
+
+@pytest.mark.parametrize("down, ps, output, ok", [(1, 0, "", False), (0, 1, "", False),
+                                               (0, 0, "container-id", False), (0, 0, "", True)])
+def test_shutdown_command_checks_owner_and_both_exit_codes(tmp_path, down, ps, output, ok):
+    marker = tmp_path / ".git" / "slipway-move"
+    marker.parent.mkdir()
+    marker.write_text("mine\n")
+    fake = (f'docker() {{ echo "$1" >> calls; if [ "$1" = compose ]; then return {down}; fi; '
+            f"echo '{output}'; return {ps}; }}; ")
+
+    def stop(move):
+        cmd = fake + self_move.stop_target_command(str(tmp_path), move)
+        return subprocess.run(["/bin/sh", "-c", cmd], cwd=tmp_path, capture_output=True).returncode
+
+    assert stop("different") != 0 and not (tmp_path / "calls").exists()
+    assert (stop("mine") == 0) is ok
+    assert (tmp_path / "calls").read_text().splitlines() == (["compose"] if down else ["compose", "ps"])
 
 
 # ------------------------------------------------------------------------------- page

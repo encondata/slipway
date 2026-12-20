@@ -223,6 +223,41 @@ async def test_a_half_failed_stop_starts_the_instance_again():
     assert not any(c.startswith("PIPED") for c in dst.commands)
 
 
+@pytest.mark.parametrize(("code", "states", "safe"), [
+    (0, NEW_STATES, False),
+    (0, "/db\texited\t0\t0\n/api\trestarting\t1\t2\n", False),
+    (0, "unknown state", False),
+    (1, "", False),
+    (0, "", True),
+    (0, "/web\texited\t0\t0\n", True),
+])
+async def test_after_a_failed_release_a_failed_stop_requires_a_positive_check(monkeypatch, code, states, safe):
+    dep_id, inst_id, old_id, new_id = await _seed(status="failed")
+    src, dst = source_remote(), Remote()
+    run = src.run
+
+    async def failed_stop(command, **kwargs):
+        if "docker stop" in command:
+            src.commands.append(command)
+            return 1, "stop failed"
+        if ".State.Status" in command:
+            src.commands.append(command)
+            return code, states
+        return await run(command, **kwargs)
+
+    monkeypatch.setattr(src, "run", failed_stop)
+    await deployer.run_deployment(dep_id, connect=_connect({"10.0.0.1": src, "10.0.0.2": dst}), github=FakeGitHub)
+    dep, inst = await _get(Deployment, dep_id), await _get(Instance, inst_id)
+    assert _index(src.commands, "docker stop") < _index(src.commands, ".State.Status")
+    if safe:
+        assert dep.status == "succeeded" and inst.host_id == new_id
+    else:
+        assert dep.status == "failed" and "Could not confirm" in dep.error
+        assert inst.host_id == old_id and inst.migrated_from is None
+        assert not any(c.startswith("PIPE ") for c in src.commands)
+        assert not any("slipway-instance" in c or "docker build" in c for c in dst.commands)
+
+
 async def test_a_failed_deploy_is_undone_and_the_old_host_starts_again():
     dep_id, inst_id, src_id, _ = await _seed()
     src, dst = source_remote(), Remote(fail_on="docker build")

@@ -5,9 +5,9 @@ description = "Slipway: deploy GitHub repositories to your own Docker hosts over
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.120.0",
     "uvicorn[standard]>=0.32",
-    "sqlalchemy[asyncio]>=2.0.36",
+    "sqlalchemy[asyncio]>=2.1.10",
     "asyncpg>=0.30",
     "alembic>=1.14",
     "pydantic>=2.9",
@@ -19,13 +19,13 @@ dependencies = [
     "asyncssh[bcrypt]>=2.18",  # bcrypt: passphrase-protected OpenSSH keys
     "jinja2>=3.1",
     "python-multipart>=0.0.18",
-    "pyyaml>=6.0",  # reads compose files for port variables where Compose cannot
+    "pyyaml>=6.0.1",  # reads compose files for port variables where Compose cannot
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
-    "pytest-asyncio>=0.24",
+    "pytest-asyncio>=0.26.0",
     "aiosqlite>=0.20",
     "pyvmomi==8.0.3.0.1",  # ESXi client tests over tests/fake_vim.py
 ]

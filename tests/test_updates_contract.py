@@ -123,7 +123,8 @@ async def test_every_outcome_parses_as_a_valid_status(rig: Rig, outcome: str):
 async def test_a_running_status_with_a_live_pid_stays_running_and_a_dead_one_is_interrupted(rig: Rig):
     assert rig.run().returncode == 0, rig.log
     status = json.loads((rig.state / f"{RUN_ID}.json").read_text())
-    sleeper = subprocess.Popen(["sleep", "30"])
+    # Linux verifies that the live PID belongs to this specific upgrade via /proc/<pid>/cmdline.
+    sleeper = subprocess.Popen([f"upgrade-{RUN_ID}.sh", "30"], executable="sleep")
     try:
         status.update(status="running", finished_at=None, pid=sleeper.pid)
         (rig.state / f"{RUN_ID}.json").write_text(json.dumps(status))

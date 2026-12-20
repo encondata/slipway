@@ -390,6 +390,7 @@ class PortOverride(BaseModel):
     service: Str = Field(min_length=1, max_length=128, pattern=ports.SERVICE_RE.pattern)
     container: int = Field(ge=1, le=65535)
     host: int = Field(ge=1, le=65535)
+    declared: int | None = Field(None, ge=1, le=65535)  # original host port when the target is published twice
     protocol: Literal["tcp", "udp"] = "tcp"
     auto: bool = False  # chosen by Slipway because the port was taken
 
@@ -502,12 +503,12 @@ class _InstanceFields(BaseModel):
     @field_validator("port_overrides")
     @classmethod
     def _one_override_per_port(cls, v: list[PortOverride] | None) -> list[PortOverride] | None:
-        seen = set()
+        seen: dict[ports.Target, set[int | None]] = {}
         for o in v or []:
-            key = (o.service, o.container, o.protocol)
-            if key in seen:
+            original = seen.setdefault((o.service, o.container, o.protocol), set())
+            if original and (o.declared is None or None in original or o.declared in original):
                 raise ValueError(f"Two port overrides for {o.service} container port {o.container}/{o.protocol}")
-            seen.add(key)
+            original.add(o.declared)
         return v
 
     @field_validator("app_settings")

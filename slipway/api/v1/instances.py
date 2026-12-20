@@ -468,7 +468,7 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
         ports=[p.model_dump() for p in body.ports or []],
         volumes=_volume_rows(body.volumes or []),
         auto_ports=True if body.auto_ports is None else body.auto_ports,
-        port_overrides=[o.model_dump() for o in body.port_overrides or []],
+        port_overrides=[o.model_dump(exclude_none=True) for o in body.port_overrides or []],
         routes=[r.model_dump() for r in body.routes or []],
         status=InstanceStatus.CREATED,
         created_by_id=ctx.user.id,
@@ -522,7 +522,7 @@ async def preflight_new(body: InstanceCreate, ctx: Writer, db: DB) -> dict[str, 
         dockerfile_path=body.dockerfile_path or "Dockerfile", manifest_file=body.manifest_file or manifest.DEFAULT_FILE,
         env=body.env or {}, app_settings=body.app_settings or {}, app_services=body.app_services,
         ports=[p.model_dump() for p in body.ports or []],
-        port_overrides=[o.model_dump() for o in body.port_overrides or []],
+        port_overrides=[o.model_dump(exclude_none=True) for o in body.port_overrides or []],
         auto_ports=True if body.auto_ports is None else body.auto_ports,
         routes=[r.model_dump() for r in body.routes or []], compose_project=f"slipway-{slug}",
     )
@@ -557,7 +557,7 @@ async def preflight_instance(instance_id: uuid.UUID, ctx: Writer, db: DB,
         if body.ports is not None:
             changes["ports"] = [p.model_dump() for p in body.ports]
         if body.port_overrides is not None:
-            changes["port_overrides"] = [o.model_dump() for o in body.port_overrides]
+            changes["port_overrides"] = [o.model_dump(exclude_none=True) for o in body.port_overrides]
         if body.routes is not None:
             changes["routes"] = [r.model_dump() for r in body.routes]
         if body.host_id is not None and body.host_id != instance.host_id:
@@ -757,7 +757,7 @@ async def _apply_update(
     if body.auto_ports is not None:
         instance.auto_ports = body.auto_ports
     if body.port_overrides is not None:
-        instance.port_overrides = [o.model_dump() for o in body.port_overrides]
+        instance.port_overrides = [o.model_dump(exclude_none=True) for o in body.port_overrides]
     if body.routes is not None:
         await _check_hostnames(db, body.routes, instance.id)
         instance.routes = [r.model_dump() for r in body.routes]

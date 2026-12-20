@@ -23,9 +23,8 @@ The steps, in order (``STEPS``):
    later, so the page can still say where Slipway went. A copy that is ``moved`` stays frozen if it is ever
    started again.
 
-A failure before ``finish`` removes what the move made on the new host and unfreezes this copy. A restart in the
-middle leaves the move ``interrupted``; when that happened after the new copy was started, this copy stays
-frozen until an admin chooses to use it again (``release``).
+Rollback only touches a checkout claimed by this move. Once a start is attempted, the source stays frozen
+until the target has been stopped and verified or an admin chooses to use this copy again (``release``).
 
 Every value placed in a remote command is a validated path, sha, branch or port, quoted with ``shlex.quote``.
 """
@@ -230,8 +229,8 @@ def _moved_message(state: dict[str, Any]) -> str:
 
 
 def _held_message(state: dict[str, Any]) -> str:
-    return (f"A move to {state.get('target_host_name') or 'another host'} was cut off after Slipway started there. "
-            "This copy doesn't change anything until an admin chooses to use it again on the Updates page")
+    return (f"Slipway may be running on {state.get('target_host_name') or 'another host'}. "
+            "This copy stays paused. Stop the other copy before choosing Use this copy again on the Updates page")
 
 
 async def recover() -> None:
@@ -247,8 +246,8 @@ async def recover() -> None:
             target = state.get("target_host_name") or "the new host"
             state["message"] = (
                 _held_message(state) if started_new else
-                f"The move stopped when Slipway restarted. This copy carries on. Before trying again, remove "
-                f"{state.get('dir') or 'the new folder'} on {target} (cd into it and run docker compose down first)."
+                f"The move stopped when Slipway restarted. This copy carries on. Before trying again, check "
+                f"{state.get('dir') or 'the new folder'} on {target} and remove only what this move created."
             )
         status = state.get("status")
         if status == "moved":
@@ -375,7 +374,8 @@ def target_check_command(folder: str, port: int, origin: str) -> str:
         "command -v git >/dev/null 2>&1 && echo git=1",
         "docker info >/dev/null 2>&1 && echo docker=1",
         "docker compose version >/dev/null 2>&1 && echo compose=1",
-        f"if [ -e {t} ]; then if [ -d {t} ] && [ -z \"$(ls -A {t} 2>/dev/null)\" ]; then echo dir=empty; "
+        f"if [ -L {t} ]; then echo dir=taken; elif [ -e {t} ]; then "
+        f"if [ -d {t} ] && entries=$(ls -A {t} 2>/dev/null) && [ -z \"$entries\" ]; then echo dir=empty; "
         "else echo dir=taken; fi; else echo dir=absent; fi",
         f"d={t}; while [ ! -e \"$d\" ]; do d=$(dirname -- \"$d\"); done",
         "[ -d \"$d\" ] && [ -w \"$d\" ] && echo writable=1",
@@ -476,7 +476,7 @@ async def plan(db: AsyncSession, *, host_id: uuid.UUID, target_dir: str | None, 
         raise UpdateError(409, f"{target.name} has no Docker Compose v2 (the docker compose command)", "host_id")
     if flags.get("git") != "1":
         raise UpdateError(409, f"{target.name} has no git", "host_id")
-    if flags.get("dir") == "taken":
+    if flags.get("dir") not in ("absent", "empty"):
         raise UpdateError(409, f"{target_dir} on {target.name} isn't empty: choose a new or empty folder", "dir")
     if flags.get("writable") != "1":
         raise UpdateError(409, f"{who} can't write {target_dir}: create it and give it to {target.username}, "
@@ -510,10 +510,19 @@ async def plan(db: AsyncSession, *, host_id: uuid.UUID, target_dir: str | None, 
 # ---------------------------------------------------------------------------- commands
 
 
-def clone_command(plan: Plan) -> str:
+def clone_command(plan: Plan, move_id: str) -> str:
+    """Reserve a new folder exclusively. Git also checks for an empty destination at clone time."""
     t = q(plan.target_dir)
-    return (f"mkdir -p -- {t} && GIT_TERMINAL_PROMPT=0 git clone --quiet -- {q(plan.origin)} {t} </dev/null 2>&1 "
-            f"&& cd -- {t} && git -c advice.detachedHead=false checkout -q -B {q(plan.branch)} {q(plan.commit)} 2>&1")
+    claim = (f"[ -d {t} ] && [ ! -L {t} ]" if plan.dir_existed else
+             f"(umask 077 && mkdir -p -- {q(posixpath.dirname(plan.target_dir))} && mkdir -- {t})")
+    return (f"{claim} && GIT_TERMINAL_PROMPT=0 git clone --quiet -- {q(plan.origin)} {t} </dev/null 2>&1 "
+            f"&& cd -- {t} && printf '%s\\n' {q(move_id)} > .git/slipway-move")
+
+
+def _owned_checkout(folder: str, move_id: str) -> str:
+    """Refuse a missing or replaced destination before touching containers or files."""
+    return (f"[ ! -L {q(folder)} ] && cd -- {q(folder)} && [ ! -L .git ] "
+            f'&& [ "$(cat .git/slipway-move)" = {q(move_id)} ]')
 
 
 def env_fix_command(folder: str, port: int) -> str:
@@ -587,16 +596,29 @@ def logs_command(folder: str) -> str:
     return f"cd -- {q(folder)} && docker compose logs --no-color --tail 60 slipway 2>&1"
 
 
-def undo_command(folder: str, *, keep_folder: bool) -> str:
-    """Remove what the move made in ``folder``: its containers, then everything in it, as root in a container."""
-    t = q(folder)
-    remove = f"docker run --rm --network none -v {q(folder + ':/r')} {CLEANUP_IMAGE} find /r -mindepth 1 -delete"
-    parts = [f"if [ -f {t}/docker-compose.yml ]; then (cd -- {t} && docker compose down --remove-orphans 2>&1); fi",
-             f"if [ -d {t} ]; then {remove}; fi"]
+def stop_target_command(folder: str, move_id: str) -> str:
+    """Only a successful shutdown and a successful, empty listing confirm that the target stopped."""
+    return (f"{_owned_checkout(folder, move_id)} && docker compose down --remove-orphans 2>&1 "
+            "&& remaining=$(docker ps -aq --filter label=com.docker.compose.project=slipway) "
+            '&& [ -z "$remaining" ]')
+
+
+def undo_command(folder: str, move_id: str, *, keep_folder: bool, override: bool) -> str:
+    """Remove the move's files, leaving unrelated files alone. Only the two data folders need root."""
+    # Check the marker again inside the container, against the directory Docker actually mounted.
+    cleanup = ('cd /r && [ ! -L .git ] && [ "$(cat .git/slipway-move)" = "$1" ] && [ ! -L data ] '
+               '&& rm -rf -- data/postgres data/files')
+    parts = [
+        _owned_checkout(folder, move_id),
+        f"if [ -d data ]; then docker run --rm --network none -v {q(folder + ':/r')} {CLEANUP_IMAGE} "
+        f"sh -c {q(cleanup)} sh {q(move_id)} && rmdir -- data; fi",
+        "git rm -qr -- .",
+        "rm -f -- .env" + (" docker-compose.override.yml" if override else ""),
+        "rm -rf -- .git",
+    ]
     if not keep_folder:
-        parts.append(f"rmdir -- {t} 2>/dev/null")
-    parts.append("true")
-    return "; ".join(parts)
+        parts.append(f"cd / && rmdir -- {q(folder)}")
+    return " && ".join(parts)
 
 
 def stop_later_command(folder: str, delay: int = STOP_DELAY) -> str:
@@ -693,7 +715,9 @@ async def _run(move_id: str, the_plan: Plan) -> None:
     rec = _Recorder(move_id)
     rec.done = ["check"]
     made_target = False
-    took_over = False  # the new copy is healthy: from here on this copy never unfreezes on its own
+    compose_started = False
+    may_be_running = False
+    launching = False
     try:
         async with connect(ssh.SSHTarget.from_host(the_plan.source)) as src, \
                 connect(ssh.SSHTarget.from_host(the_plan.target)) as dst:
@@ -701,8 +725,11 @@ async def _run(move_id: str, the_plan: Plan) -> None:
                 t = the_plan.target_dir
                 await rec.step("prepare")
                 await rec.line(f"Cloning {updates.redact(the_plan.origin)} into {t} on {the_plan.target.name}")
+                await dst.run(clone_command(the_plan, move_id), on_line=rec.line, timeout=PREPARE_TIMEOUT)
                 made_target = True
-                await dst.run(clone_command(the_plan), on_line=rec.line, timeout=PREPARE_TIMEOUT)
+                await dst.run(f"{_owned_checkout(t, move_id)} && git -c advice.detachedHead=false checkout "
+                              f"-q -B {q(the_plan.branch)} {q(the_plan.commit)} 2>&1",
+                              on_line=rec.line, timeout=PREPARE_TIMEOUT)
                 await rec.line("Copying .env")
                 await src.pipe_to(dst, f"cat -- {q(the_plan.source_dir + '/.env')}",
                                   f"umask 077 && cat > {q(t + '/.env')}")
@@ -715,6 +742,7 @@ async def _run(move_id: str, the_plan: Plan) -> None:
                 await rec.line(f"Building Slipway {the_plan.commit[:7]} on {the_plan.target.name}")
                 await dst.run(build_command(the_plan, _now()), on_line=rec.line, timeout=PREPARE_TIMEOUT)
                 await rec.line("Starting the new, empty database")
+                compose_started = True  # even a failed compose up can leave containers
                 await dst.run(db_up_command(t), on_line=rec.line, timeout=DB_UP_TIMEOUT)
                 await rec.finish_step("prepare")
 
@@ -739,18 +767,21 @@ async def _run(move_id: str, the_plan: Plan) -> None:
                 await rec.line(f"Stored snapshots copied ({copied // (1024 * 1024)} MB)")
                 await rec.finish_step("files")
 
-                await rec.step("start")
-                await rec.flush()  # the new copy's own record starts from the log as it is now
+                await rec.step("start")  # durable before launch: recover() holds this copy after a restart
                 values = await _new_copy_settings(move_id, the_plan, rec)
                 await dst.run(psql_command(t), input=settings_sql(values), on_line=rec.line, timeout=QUICK_TIMEOUT)
+                may_be_running = launching = True
                 await dst.run(start_command(t), on_line=rec.line, timeout=DB_UP_TIMEOUT)
+                launching = False
                 await _wait_healthy(dst, t, rec)
-                took_over = True
-                await rec.finish_step("start")
-            except BaseException as exc:
-                if not took_over:
-                    await _undo(rec, dst, the_plan, made_target, exc)
+            except Exception as exc:
+                # A lost connection during "up" can leave that command in flight. Never race it with "down".
+                if launching and not (isinstance(exc, ssh.CommandFailed) and exc.exit_status > 0):
+                    raise
+                if made_target and await _undo(rec, dst, the_plan, compose_started):
+                    may_be_running = False
                 raise
+            await rec.finish_step("start")
             await _finish(rec, src, the_plan)
     except asyncio.CancelledError:
         raise  # Slipway is stopping: recover() marks it interrupted at the next start
@@ -760,10 +791,10 @@ async def _run(move_id: str, the_plan: Plan) -> None:
             log.exception("Moving Slipway failed")
         message = updates.redact(ssh.clip(str(exc) if known else f"{type(exc).__name__}: {exc}", 2000))
         await rec.line(f"Failed: {message}")
-        if took_over:
-            # The new copy runs: this one must stay frozen, or two copies would manage the same hosts.
+        if may_be_running:
             await _hold(rec, the_plan, message)
             return
+        _unfreeze()
         await rec.flush(status="failed", finished_at=_now(),
                         message=f"{message}. Nothing changed here: Slipway carries on on {the_plan.source.name}.")
         async with session_scope() as db:
@@ -817,20 +848,23 @@ async def _wait_healthy(dst: ssh.RemoteSession, folder: str, rec: _Recorder) -> 
     raise _Failed("Slipway didn't become healthy on the new host (its last lines are in the log)")
 
 
-async def _undo(rec: _Recorder, dst: ssh.RemoteSession, the_plan: Plan, made_target: bool, exc: BaseException) -> None:
-    """Remove what the move made on the new host, then let this copy carry on."""
+async def _undo(rec: _Recorder, dst: ssh.RemoteSession, the_plan: Plan, compose_started: bool) -> bool:
+    """Return whether the new copy is confirmed stopped. Leave its files intact if shutdown is uncertain."""
+    folder = the_plan.target_dir
+    if compose_started:
+        try:
+            await rec.line(f"Stopping the new copy on {the_plan.target.name}")
+            await dst.run(stop_target_command(folder, rec.move_id), on_line=rec.line, timeout=DB_UP_TIMEOUT)
+        except ssh.SSHError as exc:
+            await rec.line(f"Couldn't confirm the new copy stopped: {updates.redact(str(exc))}")
+            return False
     try:
-        if made_target and not isinstance(exc, asyncio.CancelledError):
-            await rec.line(f"Removing what the move made in {the_plan.target_dir} on {the_plan.target.name}")
-            _, out = await dst.run(undo_command(the_plan.target_dir, keep_folder=the_plan.dir_existed),
-                                   check=False, timeout=DB_UP_TIMEOUT)
-            for line in out.splitlines()[-20:]:
-                await rec.line(f"  {line}")
-    except Exception as undo_exc:  # noqa: BLE001 - the move's own error is the one reported
-        await rec.line(f"Couldn't remove it: {updates.redact(str(undo_exc))}")
-    finally:
-        if not isinstance(exc, asyncio.CancelledError):
-            _unfreeze()
+        await rec.line(f"Removing what the move made in {folder} on {the_plan.target.name}")
+        await dst.run(undo_command(folder, rec.move_id, keep_folder=the_plan.dir_existed, override=the_plan.override),
+                      on_line=rec.line, timeout=DB_UP_TIMEOUT)
+    except ssh.SSHError as exc:
+        await rec.line(f"Couldn't remove all the move's files: {updates.redact(str(exc))}")
+    return True
 
 
 async def _finish(rec: _Recorder, src: ssh.RemoteSession, the_plan: Plan) -> None:

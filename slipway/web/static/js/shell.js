@@ -145,13 +145,18 @@
       setState("Nothing to connect to");
       return;
     }
-    for (const name of running) select.append(new Option(name, name));
     const wanted = root.dataset.container;
-    if (wanted && running.includes(wanted)) select.value = wanted;
+    const missing = wanted && !running.includes(wanted);
+    if (missing) {
+      select.append(new Option("Choose a container", ""));
+      setState("Requested container unavailable", "warning");
+    }
+    for (const name of running) select.append(new Option(name, name));
     select.disabled = false;
+    // A stale row link must never start a shell in a different container.
+    if (wanted) select.value = missing ? "" : wanted;
     setButton(false);
-    // Opened for one container (from its row), or there is only one: connect straight away.
-    if ((wanted && running.includes(wanted)) || running.length === 1) connect();
+    if (!missing && (wanted || running.length === 1)) connect();
   })();
 
 })();

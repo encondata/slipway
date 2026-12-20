@@ -45,7 +45,8 @@ It asks where to install (default `~/slipway`, or `/mnt/user/slipway` on Unraid)
 will use, clones the repository, writes `.env` with fresh secrets and an administrator account, builds the
 image and starts Slipway with PostgreSQL. The database lives in `data/postgres` inside the install folder and
 stored snapshots in `data/files` (set `SLIPWAY_DATA_DIR` in `.env` to move both). Run the same command again to
-update: it keeps `.env` and the data, and only prints the admin password while it still works. Or upgrade from
+update. It keeps `.env` and the data, stops for local edits to tracked files or diverging commits, and
+only prints the admin password while it still works. Or upgrade from
 Slipway itself: an admin can see the running version and start an upgrade under Updates, with a backup and
 automatic roll back, and move Slipway with all its data to another host it manages (see
 [docs/updates.md](docs/updates.md)). `SLIPWAY_DIR`, `SLIPWAY_BASE_URL`,
@@ -76,7 +77,8 @@ host, the compose network gateway such as `172.18.0.1`, or a CIDR such as `172.1
 takes the client IP from `X-Forwarded-For` for rate limiting and the audit log. Keep the default
 (`127.0.0.1`) behind a proxy and every client shares the proxy's IP, so anyone's failed logins slow
 everyone down. Never use `*`: any client could then forge its IP. If the proxy runs on the same machine,
-publish Slipway on loopback only (`"127.0.0.1:${SLIPWAY_PORT:-8000}:8000"` in docker-compose.yml).
+publish Slipway on loopback only using the [Compose override example](docs/updates.md#things-to-know)
+in `docker-compose.override.yml` (Compose 2.24.4 or newer). Leave the tracked `docker-compose.yml` intact.
 The proxy must also accept request bodies as large as the biggest snapshot you will upload (up to
 `SLIPWAY_SNAPSHOT_MAX_BYTES`, 20 GiB by default), for example `client_max_body_size 20g;` in nginx.
 
@@ -394,6 +396,10 @@ Branch names can be up to 255 characters and are never shortened. If a repositor
 longer, Slipway skips build detection for it and asks you to choose a branch when you create an instance.
 
 ## Local development
+
+Use Python 3.12 or newer. Install Node.js for the browser tests. See the
+[release checklist](docs/release-checklist.md) for the Linux runtime pins, PostgreSQL checks
+and disposable Docker startup test.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"   # re-run after pulling (adds bcrypt for passphrase keys)

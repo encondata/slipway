@@ -2384,11 +2384,8 @@ async def _plan_ports(
     Raises DeployError on a clash the instance does not allow Slipway to move. ``check`` may refuse the plan
     (raising DeployError) before anything is stored.
     """
-    overrides: dict[tuple[str | None, int, str], int] = {}
     by_service = instance.build_source in (BuildSource.COMPOSE, BuildSource.APP)
-    if by_service:
-        for o in instance.port_overrides or []:
-            overrides[(o["service"], int(o["container"]), o.get("protocol") or "tcp")] = int(o["host"])
+    overrides = ports.override_map(instance.port_overrides or [], declared) if by_service else {}
     async with _host_port_locks[instance.host_id]:
         _, output = await remote.run(ports.SCAN_COMMAND, check=False, timeout=60)
         own_names = {instance.running_container_name} if instance.claimed_container else set()
@@ -2409,7 +2406,7 @@ async def _plan_ports(
             check(plan)
         fields: dict[str, Any] = {"published_ports": ports.binding_rows(plan)}
         if by_service:
-            fields["port_overrides"] = _merge_overrides(instance.port_overrides or [], plan)
+            fields["port_overrides"] = ports.merge_overrides(instance.port_overrides or [], plan)
         else:
             fields["ports"] = [
                 {**p, "host": b.host} for p, b in zip(instance.ports, plan.bindings, strict=True)
@@ -2420,21 +2417,6 @@ async def _plan_ports(
     for key, value in fields.items():
         setattr(instance, key, value)
     return plan
-
-
-def _merge_overrides(current: list[dict[str, Any]], plan: ports.PortPlan) -> list[dict[str, Any]]:
-    """The instance's port overrides with each port Slipway moved added (marked ``auto``)."""
-    merged = [dict(o) for o in current]
-    for wanted, given, _ in plan.moved:
-        row = next(
-            (o for o in merged if (o["service"], int(o["container"]), o.get("protocol") or "tcp") == wanted.key), None
-        )
-        if row is None:
-            merged.append({"service": wanted.service, "container": wanted.container, "protocol": wanted.protocol,
-                           "host": given.host, "auto": True})
-        else:
-            row.update(host=given.host, auto=True)
-    return merged
 
 
 async def _compose_config(remote: ssh.RemoteSession, instance: Instance, release: str, **kw: Any) -> dict[str, Any]:
@@ -2483,19 +2465,6 @@ async def _port_variables_source(
     return ports.load_compose_yaml(text) if text is not None else None
 
 
-def _port_tuples(bindings: list[ports.Binding]) -> list[tuple[str, int, str, str, int]]:
-    return sorted((b.service or "", b.container, b.protocol, b.host_ip, b.host) for b in bindings)
-
-
-def _port_mismatch(instance: Instance, plan: ports.PortPlan, applied: list[ports.Binding]) -> DeployError:
-    want, got = set(_port_tuples(plan.bindings)), set(_port_tuples(applied))
-    fmt = lambda items: ", ".join(f"{s} {h}->{c}/{p}" for s, c, p, _, h in sorted(items)) or "none"  # noqa: E731
-    return DeployError(
-        f"Docker Compose on {data.host_label(instance)} did not apply the new host ports "
-        f"(expected {fmt(want - got)}; got {fmt(got - want)}); nothing was started"
-    )
-
-
 async def _prepare_compose_ports(
     remote: ssh.RemoteSession, instance: Instance, release: str, env: dict[str, str], sink: LogSink,
     tarball: Path | None = None, *, volumes: str | None = None,
@@ -2514,7 +2483,7 @@ async def _prepare_compose_ports(
     plan = await _plan_ports(remote, instance, declared, sink)
     variables, override = ports.compose_changes(plan, config)
     for old, new in plan.changed:
-        if not any(old.key == w.key for w, _, _ in plan.moved):
+        if not any(new == given for _, given, _ in plan.moved):
             await sink.line(f"Using host port {new.host} for {old.service} container port {old.container} (port override)")
     await remote.run(f"rm -f -- {q(paths.ports_override_file)} {q(paths.resolved_compose_file)}")
     if variables:
@@ -2530,10 +2499,11 @@ async def _prepare_compose_ports(
         files = {"override": paths.ports_override_file}
     # Check that Compose applied them before anything starts.
     applied = ports.compose_bindings(await _compose_config(remote, instance, release, volumes=volumes, **files))
-    if _port_tuples(applied) == _port_tuples(plan.bindings):
+    mismatch = plan.mismatch(applied, data.host_label(instance))
+    if not mismatch:
         return files
     if override is None:
-        raise _port_mismatch(instance, plan, applied)
+        raise DeployError(mismatch)
     # A Compose older than 2.24.4 adds the override's ports to the file's instead of replacing them.
     # Run this release from the resolved compose file with the planned ports instead.
     await remote.run(f"rm -f -- {q(paths.ports_override_file)}")
@@ -2545,8 +2515,8 @@ async def _prepare_compose_ports(
     await remote.write_text(paths.resolved_compose_file, ports.resolved_with_ports(current, plan))
     files = {"resolved": paths.resolved_compose_file}
     applied = ports.compose_bindings(await _compose_config(remote, instance, release, volumes=volumes, **files))
-    if _port_tuples(applied) != _port_tuples(plan.bindings):
-        raise _port_mismatch(instance, plan, applied)
+    if mismatch := plan.mismatch(applied, data.host_label(instance)):
+        raise DeployError(mismatch)
     return files
 
 

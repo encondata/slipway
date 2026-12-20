@@ -40,8 +40,8 @@ Read this before you set it up.
   you would make admins. The Updates page lists the roles that hold them.
 - The upgrade builds and runs the new commit's `Dockerfile`, `docker-compose.yml` and build as root. Anyone who
   can push to the branch you upgrade to can run code as root on the server when you click Upgrade. The page
-  warns when an update changes `docker-compose.yml`, `Dockerfile`, `.dockerignore`, `install.sh` or the upgrade
-  script, and links to the changes. Check them before you upgrade.
+  warns when an update changes `docker-compose.yml`, `Dockerfile`, `.dockerignore`, `install.sh`, the upgrade
+  script, `pyproject.toml` or either image requirements file. Review the linked changes before upgrading.
 - Saving the host and starting an upgrade only work from the web UI. API tokens can read the page's data and
   run a check, but can't do either.
 - Slipway records the host's address, user and pinned key when you save. If any of them changes later (someone
@@ -193,8 +193,9 @@ You need:
 - Docker Compose v2 and git on the new host, which must be able to read the repository the install came from.
 - No deployment or upgrade running.
 
-Choose the host and, if you like, a folder. It must be new or empty and outside the host's deploy root; empty
-means `slipway-server` in the SSH user's home folder. **Check** looks at both hosts and changes nothing. It
+Choose the host and, if you like, a folder. Use a new or empty directory outside the host's deploy root.
+Choose the directory itself instead of a symbolic link. Leaving the field empty selects `slipway-server` in
+the SSH user's home folder. **Check** looks at both hosts and changes nothing. It
 shows the new address, the version and how much data will be copied. Then **Move Slipway**:
 
 1. **Prepare**: Slipway clones the version it runs into the folder, copies `.env` (and
@@ -209,8 +210,14 @@ shows the new address, the version and how much data will be copied. Then **Move
    Slipway waits until its health check passes three times in a row.
 5. **Stop**: the old copy stops its containers 20 seconds later.
 
-If anything fails before the new copy is healthy, what the move made on the new host is removed and the old copy
-carries on as before.
+If the clone fails, Slipway leaves the destination alone. After a successful clone, Slipway checks the move's
+marker in `.git/slipway-move` before stopping containers or cleaning up files during rollback. Check the move
+log for any files left behind.
+
+Once Slipway tries to start the new copy, the old copy stays paused until rollback confirms the new copy
+has stopped. If the connection drops or shutdown fails, the move can show **Interrupted**. The pause survives
+a restart. Check which copy is running and stop the new copy before choosing **Use this copy again** on the old
+host. Changes made on the new copy do not travel back automatically.
 
 Afterwards, point your reverse proxy or DNS at the new address. `SLIPWAY_BASE_URL` is copied unchanged, so
 GitHub sign-in keeps working once that address reaches the new host. `SLIPWAY_DATA_DIR` isn't copied: the new
