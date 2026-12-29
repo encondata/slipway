@@ -1,6 +1,7 @@
 {# Claim an unmanaged compose project or container (host page). slipway.js fills it from the group the Claim button belongs to. #}
 {% from "_macros.html" import icon %}
 {% from "_instance_rows.html" import port_row, volume_row %}
+{% from "_compose_editor.html" import compose_editor %}
 <dialog class="modal" id="claim-dialog" style="width: min(760px, calc(100vw - 32px))">
   <form method="post" action="/js-required" data-form="POST /api/v1/hosts/{{ host.id }}/claim" data-claim-form
         data-then="redirect:/instances/{id}" data-success="Claimed">
@@ -40,6 +41,7 @@
           <label for="claim-compose-file">Compose file in the repository</label>
           <input class="input mono" id="claim-compose-file" name="compose_file" placeholder="docker-compose.yml">
           <span class="help">Started from <code data-claim-text="config_files"></code>.</span>
+          {{ compose_editor("#claim-repo", "#claim-branch") }}
         </div>
         <div class="callout primary">{{ icon("info") }}<div>
           Slipway keeps the project name <code data-claim-text="project"></code>, so the named volumes and networks (<code><span data-claim-text="project"></span>_…</code>) and their data stay in use, and Compose replaces the running containers instead of starting a second copy.

@@ -195,6 +195,11 @@ async def _check_hostnames(db: AsyncSession, routes: list[Any] | None, instance_
         raise HTTPException(status.HTTP_409_CONFLICT, problem)
 
 
+def check_compose_text(build_source: str, text: str | None) -> None:
+    if text and build_source != BuildSource.COMPOSE:
+        raise HTTPException(UNPROCESSABLE, "Only compose instances have a compose file to edit")
+
+
 async def _check_slug_free(db: AsyncSession, slug: str) -> None:
     """``<env>-blue``, ``-green`` and ``-data`` are reserved for every live environment (§3.2)."""
     reserved = await environments.reserved_slug(db, slug)
@@ -421,6 +426,7 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
     await _check_slug_free(db, slug)
     await _check_hostnames(db, body.routes, None)
     _check_volumes(body.build_source, body.volumes)
+    check_compose_text(body.build_source, body.compose_text)
     await _check_folder(db, host, _folder_of(host, slug, body.deploy_dir or None), None)
     if image:
         ref = registry.parse(body.image or "")  # already checked by the schema
@@ -460,6 +466,8 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
         dockerfile_path="Dockerfile" if image else body.dockerfile_path or "Dockerfile",
         build_context="." if image else body.build_context or ".",
         compose_file=body.compose_file or (repo.compose_file if repo is not None else None) or "docker-compose.yml",
+        compose_text=body.compose_text or None,
+        compose_base=body.compose_base if body.compose_text else None,
         deploy_dir=body.deploy_dir or None,
         manifest_file=body.manifest_file or manifest.DEFAULT_FILE,
         app_settings=body.app_settings or {},
@@ -481,6 +489,8 @@ async def create_instance(body: InstanceCreate, ctx: Writer, request: Request, d
     details: dict[str, Any] = {}
     if seed is not None:
         details["seed_snapshot"] = seed.name
+    if body.compose_text:
+        details["compose_edited"] = True
     if body.first_admin is not None:
         details["first_admin"] = _admin_summary(body.first_admin)
         db.add(_new_first_admin(instance, body.first_admin, body.first_admin.password, ctx.user))
@@ -519,6 +529,7 @@ async def preflight_new(body: InstanceCreate, ctx: Writer, db: DB) -> dict[str, 
         host=host, name=body.name.strip(), slug=slug, build_source=body.build_source, repository=repo,
         branch=branch, image=body.image if image else None,
         compose_file=body.compose_file or (repo.compose_file if repo is not None else None) or "docker-compose.yml",
+        compose_text=body.compose_text, compose_base=body.compose_base,
         dockerfile_path=body.dockerfile_path or "Dockerfile", manifest_file=body.manifest_file or manifest.DEFAULT_FILE,
         env=body.env or {}, app_settings=body.app_settings or {}, app_services=body.app_services,
         ports=[p.model_dump() for p in body.ports or []],
@@ -545,7 +556,8 @@ async def preflight_instance(instance_id: uuid.UUID, ctx: Writer, db: DB,
     changes: dict[str, Any] = {}
     if body is not None:
         data = body.model_dump(exclude_unset=True)
-        for key in ("branch", "compose_file", "dockerfile_path", "manifest_file", "app_settings", "auto_ports"):
+        for key in ("branch", "compose_file", "compose_text", "compose_base", "dockerfile_path", "manifest_file",
+                    "app_settings", "auto_ports"):
             if data.get(key) is not None:
                 changes[key] = data[key]
         if "app_services" in data:
@@ -578,6 +590,8 @@ async def preflight_instance(instance_id: uuid.UUID, ctx: Writer, db: DB,
     result = await preflight.run(db, draft, token=token)
     if "env" not in changes and await env_unreadable(db, instance):
         result.add(preflight.ERROR, "variables", ENV_UNREADABLE)
+    if "compose_text" not in changes and await deployer.compose_unreadable(db, instance):
+        result.add(preflight.ERROR, "source", deployer.COMPOSE_UNREADABLE)
     return result.to_json()
 
 
@@ -637,6 +651,7 @@ async def update_instance(instance_id: uuid.UUID, body: InstanceUpdate, ctx: Wri
             data.pop("image")
     await _check_seed_update(db, ctx, instance, data)
     _check_volumes(data.get("build_source") or instance.build_source, body.volumes)
+    check_compose_text(data.get("build_source") or instance.build_source, body.compose_text)
     changing = {f for f in _PLACEMENT_FIELDS if data.get(f) is not None and data[f] != getattr(instance, f)}
     if "host_id" in changing:
         target = await db.get(Host, data["host_id"])
@@ -742,6 +757,11 @@ async def _apply_update(
     for field in ("name", "branch", "build_source", "dockerfile_path", "build_context", "compose_file", "manifest_file"):
         if data.get(field) is not None:
             setattr(instance, field, data[field])
+    if body.compose_text is not None:  # "": back to the repository's file
+        instance.compose_text = body.compose_text or None
+        instance.compose_base = body.compose_base if body.compose_text else None
+    elif body.compose_base is not None and instance.compose_text is not None:
+        instance.compose_base = body.compose_base  # the repository's newer file was seen, and the edited one kept
     if data.get("image") is not None and instance.is_image:
         # Another tag or image: the next deploy pulls it (a deployed instance keeps its container until then).
         instance.image = data["image"]
@@ -767,7 +787,9 @@ async def _apply_update(
         instance.seed_content = body.seed_content
     if "seed_snapshot_id" in data:
         instance.seed_snapshot_id = body.seed_snapshot_id  # checked by _check_seed_update
-    changed = sorted(k for k in data if k not in ("env", "clear_env", "repository_id"))
+    changed = sorted(k for k in data if k not in ("env", "clear_env", "repository_id", "compose_text", "compose_base"))
+    if body.compose_text is not None:
+        changed.append("compose file contents" if body.compose_text else "compose file contents (the repository's again)")
     if switched:
         changed.insert(0, f"repository ({switched['from']} → {switched['to']})")
     # Stored values that can't be decrypted are kept, since the old key may still recover them, and the

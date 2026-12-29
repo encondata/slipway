@@ -197,9 +197,23 @@ def load_compose_yaml(text: str) -> dict[str, Any] | None:
     """A compose file as written (variables not interpolated), or None if it does not parse."""
     try:
         data = yaml.load(text, Loader=_ComposeLoader)  # noqa: S506 - a SafeLoader subclass
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, RecursionError):  # ValueError: a date that isn't one, say
         return None
     return data if isinstance(data, dict) else None
+
+
+def compose_yaml_problem(text: str) -> str | None:
+    """Where and why ``text`` is not YAML (``line 4, column 3: mapping values are not allowed here``), or None
+    when it parses or the parser can't say."""
+    try:
+        yaml.load(text, Loader=_ComposeLoader)  # noqa: S506 - a SafeLoader subclass
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark or exc.context_mark
+        where = f"line {mark.line + 1}, column {mark.column + 1}: " if mark is not None else ""
+        return f"{where}{exc.problem or exc.context or 'invalid YAML'}"
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return None
+    return None
 
 
 def parse_compose_json(output: str) -> dict[str, Any]:

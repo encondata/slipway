@@ -1,0 +1,32 @@
+{# "Show the compose file": the file a deploy will run, to check or change it. Shared by the instance form and the
+   claim dialog; slipway.js wireComposeFile reads the repository's file and keeps the hidden fields. An edited
+   version is saved with the instance (compose_text) and leaves the repository alone. #}
+{% from "_macros.html" import icon %}
+
+{% macro compose_editor(repo_select, branch_select, editing=False, text=None, base=None, unreadable=False) -%}
+<div class="stack compose-editor" style="gap: 10px" data-compose-file data-repo-select="{{ repo_select }}" data-branch-select="{{ branch_select }}"
+     {% if editing %}data-editing{% endif %} {% if text is not none %}data-saved data-base="{{ base or '' }}"{% endif %} {% if unreadable %}data-unreadable{% endif %}>
+  <div class="row wrap" style="gap: 8px 12px">
+    <label class="check"><input type="checkbox" data-compose-toggle {{ 'checked' if text is not none or unreadable }}><span><strong>Show the compose file</strong></span></label>
+    <span class="badge primary" data-compose-edited {{ 'hidden' if text is none }}>Edited</span>
+  </div>
+  <input type="hidden" name="compose_text" data-keep-empty disabled>
+  <input type="hidden" name="compose_base" disabled>
+  <div class="stack" style="gap: 10px" data-compose-panel hidden>
+    {% if unreadable %}<div class="callout warning" data-compose-lost>{{ icon("alert") }}<span>This instance's edited compose file could not be decrypted (wrong <code>SLIPWAY_ENCRYPTION_KEY</code>?), so it can't be deployed. Restore the key, edit the file again below, or go back to the repository's file.</span></div>{% endif %}
+    <p class="help" style="margin: 0" data-compose-status aria-live="polite"></p>
+    <div class="callout warning" data-compose-changed hidden>{{ icon("alert") }}<div class="stack" style="gap: 8px; min-width: 0; flex: 1">
+      <span>The repository's file has changed since this version was edited. Deploys keep using yours.</span>
+      <details><summary>Show the repository's file</summary><pre class="code compose-theirs" data-compose-theirs></pre></details>
+      <div><button class="btn btn-sm" type="button" data-compose-keep>{{ icon("check", "i-sm") }} Keep my version</button></div>
+    </div></div>
+    <textarea class="input compose-text" rows="22" wrap="off" maxlength="262144" spellcheck="false" autocapitalize="off" autocomplete="off"
+              data-compose-text aria-label="Compose file contents">
+{{ text or '' }}</textarea>
+    <div class="row wrap" style="gap: 8px 12px">
+      <button class="btn btn-sm" type="button" data-compose-reset disabled>{{ icon("restart", "i-sm") }} Use the repository's file</button>
+      <span class="help">Changes are saved, encrypted, with this instance and used on every deploy. The repository isn't changed.</span>
+    </div>
+  </div>
+</div>
+{%- endmacro %}

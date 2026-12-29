@@ -206,6 +206,17 @@ ends in a backslash and also needs quoting requires a recent Docker Compose rele
 interpolates them with `${...}` (a service's `env_file: .env` does see Slipway's values), so set the derived
 variable in Slipway too.
 
+**The compose file:** *Show the compose file*, under the compose file's path when creating, editing or claiming an
+instance, shows the file the deploy will run, read from the chosen branch. Changing it there makes it the
+instance's own version: it is stored encrypted, checked by **Check before deploying**, and written over the
+repository's file in every release from then on (relative paths still start from its folder), while the repository
+stays as it is. The instance page marks it *Edited in Slipway*. When the repository's file changes later, the
+preflight, the deployment log and the form say so; the edited one is used until you choose **Use the repository's
+file**. A path the repository doesn't have works too: write the file there. API: `GET
+/api/v1/repositories/{id}/compose-file?branch=...&compose_file=...` answers its `text` and `digest`; send
+`compose_text` (`""` goes back to the repository's) with that digest as `compose_base` when creating or updating
+an instance. Apps described by a `slipway.yml` don't have this.
+
 **Host ports:** before it builds or stops anything, a deployment checks the host ports it will publish
 against the ports in use on the host: listening sockets (`/proc/net`), ports Docker publishes for other
 containers, and ports other Slipway instances on the host were given (even while they are stopped). Its own
@@ -484,7 +495,8 @@ access already means root on the host.
 deployed branch as is (bind mounts, `privileged`, host namespaces and so on), ignoring the instance's port
 mapping and volume settings (only host ports can be overridden). So anyone who can push to that branch, together with anyone holding
 `deployments:create`, effectively has root on that host and can read every other instance's `shared/.env`
-there. Use one host per trust level and protect deployed branches; on hosts that run compose instances from
+there. So does anyone holding both `instances:write` and `deployments:create`: they can edit the compose file in
+Slipway, or mount any host folder. Use one host per trust level and protect deployed branches; on hosts that run compose instances from
 less-trusted branches, consider rootless Docker or userns-remap. The instance form shows this warning.
 
 The role editor shows every permission a role holds, including `*`, `resource:*` wildcards and permissions

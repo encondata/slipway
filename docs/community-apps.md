@@ -18,6 +18,8 @@ Slipway can run apps other people publish, two ways:
   **Fill variables** adds them to the instance's environment: a relative folder such as `./library` becomes
   `<instance folder>/data/library`, since the release directory is replaced on every deploy, and a variable named
   `…PASSWORD` or `…SECRET` gets a random value. API: `GET /api/v1/repositories/{id}/compose-env?branch=...&compose_file=...`.
+  **Show the compose file** shows the file itself, and lets you change it for this instance without forking the
+  project (see [the README](../README.md#preparing-a-host)).
 - **A container image.** Instances → Create Instance → **Container image** (or Repositories → **Run an image**)
   takes `nginx:1.27`, `linuxserver/jellyfin`, `lscr.io/linuxserver/jellyfin:latest`, `ghcr.io/owner/app:v2`,
   `name@sha256:…` or a `hub.docker.com` page. **Look up** reads the image's exposed ports, volumes and default

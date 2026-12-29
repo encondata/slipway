@@ -190,6 +190,34 @@ async def compose_env(
     }
 
 
+@router.get("/{repo_id}/compose-file")
+async def compose_file_text(
+    repo_id: uuid.UUID, ctx: ManifestReader, db: DB,
+    branch: Annotated[str, Query(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._/-]+$")],
+    compose_file: Annotated[str, Query(max_length=255)] = "docker-compose.yml",
+) -> dict[str, Any]:
+    """The repository's compose file on ``branch``, to check or edit before deploying: ``{found, path, text,
+    digest}``. ``digest`` goes back as ``compose_base`` with an edited version."""
+    if not (ctx.can(Perm.INSTANCES_WRITE) or ctx.can(Perm.ENVIRONMENTS_WRITE)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Missing permission: {Perm.INSTANCES_WRITE}")
+    repo = await _get(db, repo_id)
+    try:
+        path = deployer.clean_relative_path(compose_file)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    token, _ = github_token_for(ctx.user)
+    try:
+        async with GitHubClient(token) as gh:
+            text = await gh.get_file(repo.github_id, path, branch)
+            if text is None:
+                await gh.get_commit(repo.github_id, branch)  # as in get_manifest: only a file can be missing
+    except GitHubError as exc:
+        raise _gh_error(exc) from exc
+    if text is None:
+        return {"found": False, "path": path, "text": None, "digest": None}
+    return {"found": True, "path": path, "text": text, "digest": deployer.compose_digest(text)}
+
+
 @router.get("/{repo_id}/readme")
 async def readme(repo_id: uuid.UUID, ctx: Reader, db: DB) -> dict[str, str | None]:
     repo = await _get(db, repo_id)

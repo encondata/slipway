@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, Text, UniqueConstraint, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from slipway.core.crypto import EncryptedJSON
+from slipway.core.crypto import EncryptedJSON, EncryptedText
 from slipway.db.base import Base, Timestamps, UUIDPrimaryKey
 from slipway.models.host import Host
 from slipway.models.repository import Repository
@@ -114,6 +114,11 @@ class Instance(UUIDPrimaryKey, Timestamps, Base):
     dockerfile_path: Mapped[str] = mapped_column(String(255), default="Dockerfile")
     build_context: Mapped[str] = mapped_column(String(255), default=".")
     compose_file: Mapped[str] = mapped_column(String(255), default="docker-compose.yml")
+    # Compose mode: the instance's own version of that file, which every deploy runs in place of the
+    # repository's (None: the repository's). Encrypted, since people write passwords into compose files.
+    # compose_base is the SHA-256 of the repository's file it was edited from (deployer.compose_digest).
+    compose_text: Mapped[str | None] = mapped_column(EncryptedText)
+    compose_base: Mapped[str | None] = mapped_column(String(64))
     # The instance's own folder on the host (releases, shared settings, ``current``). None: a folder
     # named after the slug in the host's deploy root, which moves with that root.
     deploy_dir: Mapped[str | None] = mapped_column(String(255))

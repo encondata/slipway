@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon, badge, meter, disk_meters, empty %}
 {% from "_instance_rows.html" import port_row, volume_row, compose_volume_row, route_row %}
+{% from "_compose_editor.html" import compose_editor %}
 {% set editing = instance is not none %}
 {# Where the code comes from: a repository (Dockerfile, compose, app) or a public container image. #}
 {# A repository can be added by URL right on this form by anyone who may add repositories. #}
@@ -147,6 +148,8 @@
           <label for="cf">Compose file</label>
           <input class="input mono" id="cf" name="compose_file" {{ 'disabled' if paths_locked }} value="{{ instance.compose_file if editing else (selected_repo.compose_file if selected_repo and selected_repo.compose_file else 'docker-compose.yml') }}">
           <span class="help">A path from the repository's root, such as <code>docker/docker-compose.yml</code>. Ports and volumes come from the compose file; host ports can be changed, and volumes added, under Runtime Configuration. The variables below override the repository's <code>.env</code> (next to the compose file) and are passed literally.</span>
+          {{ compose_editor("#repo-select", "#branch-select", editing=editing, text=instance.compose_text if editing else none,
+                            base=instance.compose_base if editing else none, unreadable=compose_unreadable|default(false)) }}
           {% if not editing %}<div data-compose-env data-repo-select="#repo-select" data-branch-select="#branch-select" hidden></div>{% endif %}
         </div>
         <div class="stack" style="gap: 14px" data-show-when="build_source=app" data-app-form

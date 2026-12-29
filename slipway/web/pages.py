@@ -1087,6 +1087,7 @@ async def edit_instance(request: Request, db: DB, ctx: PageAuth, instance_id: uu
     return await render(
         request, db, "instance_form.html", ctx, instance=instance, env=instance.env or {},
         env_unreadable=await env_unreadable(db, instance), selected_repo=instance.repository, locked=locked,
+        compose_unreadable=await deployer.compose_unreadable(db, instance),
         paths_locked=paths_locked, folder=_folder(instance), switch_repo=switch_repo,
         seed_snapshots=await _seed_snapshots(db, ctx, instance.seed_snapshot_id), **context,
     )

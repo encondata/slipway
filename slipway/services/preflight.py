@@ -56,6 +56,8 @@ class Draft:
     branch: str | None = None
     image: str | None = None
     compose_file: str = "docker-compose.yml"
+    compose_text: str | None = None  # the compose file as edited in Slipway; None or "": the repository's
+    compose_base: str | None = None  # the digest of the repository's file it was edited from
     dockerfile_path: str = "Dockerfile"
     manifest_file: str = manifest.DEFAULT_FILE
     env: dict[str, str] = field(default_factory=dict)
@@ -76,6 +78,7 @@ class Draft:
             host=instance.host, name=instance.name, slug=instance.slug, build_source=str(instance.build_source),
             repository=instance.repository, branch=instance.branch, image=instance.image,
             compose_file=instance.compose_file or "docker-compose.yml",
+            compose_text=instance.compose_text, compose_base=instance.compose_base,
             dockerfile_path=instance.dockerfile_path or "Dockerfile",
             manifest_file=instance.manifest_file or manifest.DEFAULT_FILE,
             env=dict(instance.env or {}), app_settings=dict(instance.app_settings or {}),
@@ -376,10 +379,13 @@ async def _compose(draft: Draft, result: Result, token: str | None) -> tuple[lis
     folder = posixpath.dirname(path)
     try:
         async with GitHubClient(token) as gh:
-            text = await gh.get_file(repo.github_id, path, branch)
+            theirs = await gh.get_file(repo.github_id, path, branch)
+            text = draft.compose_text or theirs
             if text is None:
                 result.add(ERROR, "source", f"{repo.full_name} has no {path} on branch {branch}")
                 return None, {}
+            if theirs is None:
+                await gh.get_commit(repo.github_id, branch)  # the file may be Slipway's alone, but not the branch
             try:
                 names = set(await gh.list_dir(repo.github_id, folder, branch))
             except GitHubError:
@@ -387,14 +393,22 @@ async def _compose(draft: Draft, result: Result, token: str | None) -> tuple[lis
             repo_env_text = await gh.get_file(repo.github_id, posixpath.join(folder, ".env"), branch) if ".env" in names else None
             raw = ports.load_compose_yaml(text)
             if raw is None or not isinstance(raw.get("services"), dict) or not raw["services"]:
-                result.add(ERROR, "source", f"{path} is not a compose file with services (its YAML does not parse, "
-                                            "or it has no services:)")
+                problem = ports.compose_yaml_problem(text)
+                result.add(ERROR, "source", f"{path} is not a compose file with services " + (
+                    f"(its YAML does not parse: {problem})" if problem else
+                    "(its YAML does not parse, or it has no services:)"))
                 return None, {}
             missing_files = await _missing_env_files(gh, draft, raw, names)
     except GitHubError as exc:
         result.add(ERROR, "source", _gh_text(draft, exc, path))
         return None, {}
-    result.add(OK, "source", f"Read {path} on {branch}")
+    if draft.compose_text:
+        result.add(OK, "source", f"Read {path} as edited in Slipway")
+        if theirs is not None and draft.compose_base and deployer.compose_digest(theirs) != draft.compose_base:
+            result.add(WARNING, "source", f"{path} on {branch} has changed since it was edited in Slipway: the deploy "
+                                          "uses the edited one. Show the compose file on the instance's form to compare")
+    else:
+        result.add(OK, "source", f"Read {path} on {branch}")
     if raw.get("include") or any(isinstance(s, dict) and s.get("extends") for s in raw["services"].values()):
         result.add(WARNING, "source", f"{path} uses include or extends: only the services written in it are checked")
     repo_env: dict[str, str] = parse_dotenv(repo_env_text)[0] if repo_env_text is not None else {}

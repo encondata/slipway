@@ -41,6 +41,10 @@ RoleName = Annotated[str, Field(max_length=64), NoNul]
 Permission = Annotated[str, Field(max_length=64), NoNul]
 EnvKey = Annotated[str, Field(max_length=255), NoNul]
 EnvValue = Annotated[str, Field(max_length=32768), NoNul]
+# A compose file edited in Slipway ("" goes back to the repository's), and the digest of the repository's file it
+# was edited from, as GET /repositories/{id}/compose-file gives it.
+ComposeText = Annotated[str, Field(max_length=256 * 1024), NoNul, AfterValidator(lambda v: v if v.strip() else "")]
+ComposeBase = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class Out(BaseModel):
@@ -467,6 +471,8 @@ class _InstanceFields(BaseModel):
     dockerfile_path: Annotated[str, Field(max_length=255), NoNul] | None = None
     build_context: Annotated[str, Field(max_length=255), NoNul] | None = None
     compose_file: Annotated[str, Field(max_length=255), NoNul] | None = None
+    compose_text: ComposeText | None = None
+    compose_base: ComposeBase | None = None
     # App mode: the manifest in the repository, its settings' values and the optional services that run
     # (None leaves them as they are; on create, each optional service's default).
     manifest_file: Annotated[str, Field(max_length=255), NoNul] | None = None
@@ -612,6 +618,7 @@ class InstanceOut(Out):
     dockerfile_path: str
     build_context: str
     compose_file: str
+    compose_edited: bool = False  # deploys use a version of it edited in Slipway, not the repository's
     manifest_file: str = manifest.DEFAULT_FILE
     app_settings: dict[str, str] = {}
     app_services: list[str] | None = None
@@ -677,6 +684,7 @@ class InstanceOut(Out):
             dockerfile_path=i.dockerfile_path,
             build_context=i.build_context,
             compose_file=i.compose_file,
+            compose_edited=i.build_source == "compose" and i.compose_text is not None,
             manifest_file=i.manifest_file or manifest.DEFAULT_FILE,
             app_settings=i.app_settings or {},
             app_services=i.app_services,
@@ -762,6 +770,8 @@ class ClaimIn(BaseModel):
     dockerfile_path: Annotated[str, Field(max_length=255), NoNul] | None = None
     build_context: Annotated[str, Field(max_length=255), NoNul] | None = None
     compose_file: Annotated[str, Field(max_length=255), NoNul] | None = None
+    compose_text: ComposeText | None = None
+    compose_base: ComposeBase | None = None
     # The instance's own folder on the host; default <host deploy root>/<slug>.
     deploy_dir: Annotated[str, Field(max_length=255), NoNul] | None = None
     ports: list[PortMapping] | None = Field(None, max_length=100)  # Dockerfile mode; default: the container's
