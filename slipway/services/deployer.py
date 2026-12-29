@@ -1113,11 +1113,6 @@ def left_behind(output: str) -> str | None:
     return next((ln.split(LEFT_MARK, 1)[1].strip() for ln in output.splitlines() if LEFT_MARK in ln), None)
 
 
-def _last_line(output: str) -> str:
-    lines = [line for line in output.strip().splitlines() if line.strip()]
-    return clean_text(lines[-1].strip())[:200] if lines else ""
-
-
 async def move_deploy_root(
     host: Host,
     instances: list[Instance],
@@ -4252,8 +4247,15 @@ async def _read_small(remote: ssh.RemoteSession, path: str, limit: int) -> str |
     return read_hex_output(output).decode("utf-8", "replace")
 
 
+# What Docker prints after an error, on a line of its own: a pointer to its help, never the reason.
+_DOCKER_HINT = re.compile(r"^(?:Run|See) '.* --help'(?: for more information)?\.?$")
+
+
 def _last_line(output: str, default: str = "") -> str:
-    return next((ln.strip() for ln in reversed(output.splitlines()) if ln.strip()), default)
+    """The last line that says something: a failed ``docker run`` ends with a hint about ``--help``, after the
+    line with the reason."""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    return next((ln for ln in reversed(lines) if not _DOCKER_HINT.match(ln)), lines[-1] if lines else default)
 
 
 async def _take_backup(c: _AppRun, reason: str, *, files: bool, sets_dep: bool = True,

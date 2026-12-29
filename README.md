@@ -293,7 +293,9 @@ changes until you start it. The migration shows up in the deployment history as 
 1. Slipway checks both hosts again. The instance's folder must be free on the new host, and so must each
    volume and mounted path it copies, and no containers of the same compose project may run there (Compose
    would take them over). With hostnames, Switchyard must be able to apply right away, so the
-   hostnames never point at stopped containers.
+   hostnames never point at stopped containers. When it can't (it doesn't answer, or other changes wait in
+   it), tick *Migrate anyway* (`"force": true` in the API) to go ahead: the hostnames keep pointing at the old
+   host until you use *Sync proxy* on the instance page. It passes over Switchyard only, nothing else.
 2. It stops the instance on the old host so the data does not change while it is copied.
 3. It copies the `shared` files of the instance's folder, every named volume the containers use and every
    bind-mounted path outside the instance's folder (to the same path). The data streams from host to host

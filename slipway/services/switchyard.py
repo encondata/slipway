@@ -201,6 +201,9 @@ class SwitchyardClient:
                     message += " " + "; ".join(f"{k}: {v}" for k, v in data["fields"].items())
             except (ValueError, AttributeError):
                 code, message = "", resp.text[:200] or resp.reason_phrase
+                if resp.status_code in (502, 503, 504):  # Switchyard's own errors are JSON
+                    message = (f"{resp.status_code} {resp.reason_phrase}, from the proxy in front of Switchyard: "
+                               "Switchyard itself did not answer it")
             raise SwitchyardError(f"Switchyard {method} {path}: {message}", resp.status_code, code)
         if resp.status_code == 204 or not resp.content:
             return None

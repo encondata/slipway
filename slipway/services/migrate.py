@@ -152,6 +152,8 @@ class Plan:
     running: bool
     items: list[Item] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # block the migration
+    # Why the hostnames could not follow to the new host right away; blocks the migration unless it is forced.
+    proxy_problem: str = ""
     notes: list[str] = field(default_factory=list)
     claimed: bool = False  # Slipway has not deployed the instance yet: the new host gets its first build
     commit: str | None = None  # the commit the new host deploys, when known before it starts
@@ -159,18 +161,20 @@ class Plan:
     def selected(self, skip: set[str]) -> list[Item]:
         return [i for i in self.items if i.copy and i.id not in skip]
 
-    def blocking(self, skip: set[str]) -> list[str]:
-        return self.problems + [f"{i.name}: {i.conflict}" for i in self.selected(skip) if i.conflict]
+    def blocking(self, skip: set[str], *, force: bool = False) -> list[str]:
+        """What stops the migration. ``force`` passes over Switchyard only, never a host or data problem."""
+        proxy = [self.proxy_problem] if self.proxy_problem and not force else []
+        return self.problems + proxy + [f"{i.name}: {i.conflict}" for i in self.selected(skip) if i.conflict]
 
     def total_kb(self, skip: set[str]) -> int:
         return sum(i.size_kb or 0 for i in self.selected(skip))
 
-    def out(self, skip: set[str]) -> dict[str, Any]:
+    def out(self, skip: set[str], *, force: bool = False) -> dict[str, Any]:
         return {
             "source": self.source.name, "target": self.target.name,
             "source_dir": self.source_dir, "target_dir": self.target_dir, "running": self.running,
             "items": [i.out(skip) for i in self.items], "problems": self.problems, "notes": self.notes,
-            "blocking": self.blocking(skip), "total_kb": self.total_kb(skip),
+            "proxy_problem": self.proxy_problem, "blocking": self.blocking(skip, force=force), "total_kb": self.total_kb(skip),
             "claimed": self.claimed, "commit": self.commit,
         }
 
@@ -465,10 +469,10 @@ async def build_plan(
         else:
             blocker = await switchyard.apply_blocker(config)
             if blocker:
-                plan.problems.append(
-                    f"Switchyard can't apply changes right now ({blocker}). The hostnames would keep pointing at "
-                    f"{instance.host.name} after its containers stop: apply or discard the waiting changes in "
-                    "Switchyard first"
+                plan.proxy_problem = (
+                    f"Switchyard can't take the hostnames to {target.name} right now: {blocker}. Until that is "
+                    f"settled and the hostnames are synced, they keep pointing at {old}, where the containers are "
+                    "stopped"
                 )
     if any(o.get("auto") for o in instance.port_overrides or []):
         plan.notes.append(f"Ports Slipway moved on {instance.host.name} are tried as the compose file sets them on "
@@ -618,6 +622,7 @@ class _Run:
         self.skip: set[str] = set(migration.get("skip") or [])
         self.trial = bool(migration.get("trial"))
         self.keep = bool(migration.get("keep"))
+        self.force = bool(migration.get("force"))  # migrate although Switchyard can't take the hostnames now
         self.commit: str | None = migration.get("commit") or None  # a claimed instance's trial-run commit
         self.src, self.dst, self.connect, self.github = src, dst, connect, github
         self.previous = str(job.status_before or InstanceStatus.CREATED)
@@ -685,7 +690,9 @@ class _Run:
                     await self.say(f"Will not copy {item.label}: {'unticked' if item.copy else item.note}")
             for note in plan.notes:
                 await self.say(f"Note: {note}")
-            blocking = plan.blocking(self.skip)
+            blocking = plan.blocking(self.skip, force=self.force)
+            if plan.proxy_problem and self.force:
+                await self.say(f"Warning: {plan.proxy_problem}. Migrating anyway, as asked")
             if blocking:
                 raise DeployError("Nothing was changed. " + "; ".join(blocking))
 
@@ -899,11 +906,17 @@ class _Run:
             return
         await steps.begin("proxy")
         try:
-            await switchyard.sync_and_store(inst, say=self.say)
+            entries = await switchyard.sync_and_store(inst, say=self.say)
         except Exception as exc:  # the containers run: a proxy problem never fails the migration
             log.warning("Proxy sync after migrating %s failed: %s", inst.name, exc)
             await self.say(f"Proxy: could not update Switchyard: {exc}. Use Sync proxy on the instance page")
             await steps.end("warning", note=str(exc))
+            return
+        behind = [e["hostname"] for e in entries if e["state"] != "live"]
+        if behind:  # unlike after a deploy, what they point at is stopped now
+            note = f"Not on {self.target.name} yet: {', '.join(behind)}"
+            await self.say(f"Proxy: {note}. Once Switchyard is settled, use Sync proxy on the instance page")
+            await steps.end("warning", note=note)
         else:
             await steps.end("succeeded")
 
