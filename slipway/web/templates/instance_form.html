@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import icon, badge, meter, empty %}
+{% from "_macros.html" import icon, badge, meter, disk_meters, empty %}
 {% from "_instance_rows.html" import port_row, volume_row, compose_volume_row, route_row %}
 {% set editing = instance is not none %}
 {# Where the code comes from: a repository (Dockerfile, compose, app) or a public container image. #}
@@ -215,7 +215,7 @@
           <span><strong>{{ h.name }}</strong><small class="mono">{{ h.address }}</small></span>
           <span class="choice-meta">
             {{ badge("host", h.status) }}
-            {% if h.metrics.cpu_percent is defined %}{{ meter("CPU", h.metrics.cpu_percent) }}{{ meter("RAM", h.metrics.mem_percent) }}{% endif %}
+            {% if h.metrics.cpu_percent is defined %}{{ meter("CPU", h.metrics.cpu_percent) }}{{ meter("RAM", h.metrics.mem_percent) }}{% endif %}{{ disk_meters(h.metrics) }}
           </span>
         </label>
         {% endfor %}
@@ -224,7 +224,7 @@
           <label for="deploy-dir">Folder on the host <span class="subtle">(optional)</span></label>
           <input class="input mono" id="deploy-dir" name="deploy_dir" value="{{ (instance.deploy_dir or '') if editing else '' }}" data-keep-empty
                  data-slug="{{ instance.slug if editing else '' }}" placeholder="{{ folder if editing else '' }}" autocapitalize="off" spellcheck="false">
-          <span class="help">Where Slipway keeps this instance's releases and settings: any folder of its own on the host. Leave it empty for <code data-folder-default>{{ folder if editing else "the host's deploy root / instance name" }}</code>.{% if editing and locked %} Changing it moves the instance's files there when you save; its containers keep running.{% endif %}</span>
+          <span class="help">Where Slipway keeps this instance's releases and settings: any folder of its own on the host. Leave it empty for <code data-folder-default>{{ folder if editing else "the host's default folder / instance name" }}</code>.{% if editing and locked %} Changing it moves the instance's files there when you save; its containers keep running.{% endif %}</span>
           <div class="callout warning" data-unraid-warning hidden>{{ icon("alert") }}<span>This host runs Unraid, which clears everything outside <code>/mnt</code> and <code>/boot</code> when it restarts. Use a folder under <code>/mnt/user</code>, such as <code>/mnt/user/appdata/&lt;name&gt;</code>.</span></div>
         </div>
       </div>

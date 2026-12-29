@@ -110,7 +110,8 @@ async def main() -> None:
                 auth_method="key", public_key=ssh.generate_keypair(f"slipway@{name}")[1], host_key=key,
                 host_key_fingerprint=ssh.fingerprint(key), status=status, last_checked_at=now - timedelta(minutes=3),
                 docker_version="27.3.1", os_info="Ubuntu 24.04.1 LTS",
-                metrics={"cpus": 8, "cpu_percent": cpu, "mem_total_mb": 32768, "mem_percent": mem, "containers_running": random.randint(3, 14)},
+                metrics={"cpus": 8, "cpu_percent": cpu, "mem_total_mb": 32768, "mem_percent": mem, "containers_running": random.randint(3, 14),
+                         "disk_percent": 58.0, "disk_total_mb": 480000, "disk_free_mb": 201600},
                 last_error="Memory pressure above 75%" if status == "warning" else None,
             )
             db.add(hosts[name])

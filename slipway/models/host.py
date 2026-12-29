@@ -20,7 +20,8 @@ class HostAuthMethod(StrEnum):
 
 
 class HostOS(StrEnum):
-    UBUNTU = "ubuntu"
+    UBUNTU = "ubuntu"  # Slipway can set a new server up itself
+    UNRAID = "unraid"  # brings its own Docker and signs in as root: only ever added as an existing server
 
 
 class HostSetupStatus(StrEnum):
@@ -81,7 +82,8 @@ class Host(UUIDPrimaryKey, Timestamps, Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     docker_version: Mapped[str | None] = mapped_column(String(64))
     os_info: Mapped[str | None] = mapped_column(String(255))
-    # {"cpu_percent", "mem_percent", "mem_total_mb", "cpus", "containers_running"}
+    # ssh.ProbeResult.metrics: {"cpu_percent", "mem_percent", "mem_total_mb", "cpus", "containers_running"}, and
+    # the disks as "disk_*" and "root_disk_*" when they could be read.
     metrics: Mapped[dict[str, Any]] = mapped_column(default=dict)
 
     # The operating system picked when the host was added (None for hosts added before there was a choice).

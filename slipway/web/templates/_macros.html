@@ -60,6 +60,21 @@
 </div>
 {%- endmacro %}
 
+{#- A host's disks from its metrics, each labelled with its free space: Docker's, and the one its default folder is
+    on when that is another disk (Unraid). ``long`` adds the size. A check from before sizes were kept has only the
+    percentage. -#}
+{% macro disk_meters(m, long=False) -%}
+{%- set two = m.root_disk_percent is defined -%}
+{%- if m.disk_percent is defined %}{{ meter(_disk_label("Docker" if two else "Disk", m.disk_free_mb, m.disk_total_mb, long, two), m.disk_percent) }}{% endif -%}
+{%- if two %}{{ meter(_disk_label("Default folder" if long else "Folder", m.root_disk_free_mb, m.root_disk_total_mb, long, two), m.root_disk_percent) }}{% endif -%}
+{%- endmacro %}
+{% macro _disk_label(name, free, total, long, two) -%}
+{%- if free is not defined or free is none -%}{{ name }}
+{%- elif long -%}{{ name }}{{ " disk" if two else "" }} ({{ (free * 1048576)|bytes }} free of {{ (total * 1048576)|bytes }})
+{%- else -%}{{ name ~ " " if two else "" }}{{ (free * 1048576)|bytes }} free
+{%- endif -%}
+{%- endmacro %}
+
 {% macro avatar(u, cls="") -%}
 {%- if u.avatar_url -%}
 <img class="avatar {{ cls }}" src="{{ u.avatar_url }}" alt="">

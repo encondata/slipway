@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import icon, badge, meter, stat, empty, repo_icon, migration_chip %}
+{% from "_macros.html" import icon, badge, meter, disk_meters, stat, empty, repo_icon, migration_chip %}
 {% block title %}Overview{% endblock %}
 {% block content %}
 {% set can_repos = auth.can(Perm.REPOS_READ) %}
@@ -90,7 +90,7 @@
     </div>
     {% if hosts %}
     <div class="table-wrap"><table class="table">
-      <thead><tr><th>Host</th><th>Health</th><th>CPU</th><th>RAM</th></tr></thead>
+      <thead><tr><th>Host</th><th>Health</th><th>CPU</th><th>RAM</th><th>Disk</th></tr></thead>
       <tbody>
       {% for h in hosts %}
         <tr>
@@ -98,6 +98,7 @@
           <td>{{ badge("host", h.status) }}</td>
           <td>{% if h.metrics.cpu_percent is defined %}{{ meter("CPU", h.metrics.cpu_percent) }}{% else %}<span class="subtle">—</span>{% endif %}</td>
           <td>{% if h.metrics.mem_percent is defined %}{{ meter("RAM", h.metrics.mem_percent) }}{% else %}<span class="subtle">—</span>{% endif %}</td>
+          <td>{% if h.metrics.disk_percent is defined or h.metrics.root_disk_percent is defined %}<div class="stack" style="gap: 6px">{{ disk_meters(h.metrics) }}</div>{% else %}<span class="subtle">—</span>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>

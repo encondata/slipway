@@ -209,6 +209,10 @@ async def create_host(body: HostCreate, ctx: Writer, request: Request, db: DB) -
     one-time admin login (follow it with GET /hosts/{id}/setup)."""
     if await db.scalar(select(Host).where(Host.name == body.name)):
         raise HTTPException(status.HTTP_409_CONFLICT, "A host with this name already exists")
+    if body.setup == "new" and body.os_type not in provisioning.OS_LABELS:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Slipway can only set up Ubuntu servers: add this one as an existing server"
+        )
     admin = _admin_login(body.admin_username, body.admin_password, body.username) if body.setup == "new" else None
     if admin is not None:
         body = body.model_copy(update={"auth_method": "generate"})  # Slipway installs its own key
@@ -219,7 +223,7 @@ async def create_host(body: HostCreate, ctx: Writer, request: Request, db: DB) -
         username=body.username,
         label=body.label or "",
         description=body.description or "",
-        deploy_root=body.deploy_root or "/opt/slipway",
+        deploy_root=body.deploy_root or hosts.default_deploy_root(body.os_type),
         proxy_address=body.proxy_address or None,
         lan_address=body.lan_address or None,
         os_type=body.os_type,

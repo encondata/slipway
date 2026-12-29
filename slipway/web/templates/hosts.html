@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import icon, badge, meter, empty %}
+{% from "_macros.html" import icon, badge, meter, disk_meters, empty %}
 {% block title %}Hosts{% endblock %}
 {#- The host list grows with the window: on a wide or ultrawide screen it uses the width instead of stopping at
     the 1600px every other page keeps. #}
@@ -19,7 +19,7 @@
   {% if hosts %}
   {% set can_instances = auth.can(Perm.INSTANCES_READ) %}
   <div class="table-wrap"><table class="table">
-    <thead><tr><th>Host</th><th>Label</th><th>Health</th><th>CPU</th><th>RAM</th><th>Docker</th>{% if can_instances %}<th>Instances</th>{% endif %}<th>Checked</th><th class="num">Actions</th></tr></thead>
+    <thead><tr><th>Host</th><th>Label</th><th>Health</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Docker</th>{% if can_instances %}<th>Instances</th>{% endif %}<th>Checked</th><th class="num">Actions</th></tr></thead>
     <tbody>
     {% for h in hosts %}{% set hv = views[h.id] %}
       <tr>
@@ -29,6 +29,7 @@
         <td>{% if h.setup_running %}<span class="badge warning spin">Setting up</span>{% elif h.setup_status in ("failed", "interrupted") %}<span class="badge error">Setup failed</span>{% else %}{% if hv.built %}{{ badge("host", h.status) }}{% endif %}{% if hv.chip %} {{ build_chip(hv) }}{% endif %}{% endif %}</td>
         <td>{% if h.metrics.cpu_percent is defined %}{{ meter("CPU", h.metrics.cpu_percent) }}{% else %}<span class="subtle">—</span>{% endif %}</td>
         <td>{% if h.metrics.mem_percent is defined %}{{ meter("RAM", h.metrics.mem_percent) }}{% else %}<span class="subtle">—</span>{% endif %}</td>
+        <td>{% if h.metrics.disk_percent is defined or h.metrics.root_disk_percent is defined %}<div class="stack" style="gap: 6px">{{ disk_meters(h.metrics) }}</div>{% else %}<span class="subtle">—</span>{% endif %}</td>
         <td class="mono subtle">{{ h.docker_version or "—" }}</td>
         {% if can_instances %}<td>{{ counts.get(h.id, 0) }}</td>{% endif %}
         <td class="muted nowrap">{{ h.last_checked_at|timeago }}</td>
@@ -45,7 +46,7 @@
     </tbody>
   </table></div>
   {% else %}
-    {% call empty("hosts", "No hosts yet", "Add a Linux machine. Slipway can set up a new Ubuntu server with a one-time admin login, or connect to one that already runs Docker.") %}
+    {% call empty("hosts", "No hosts yet", "Add a Linux or Unraid machine. Slipway can set up a new Ubuntu server with a one-time admin login, or connect to one that already runs Docker.") %}
       {% if auth.can(Perm.HOSTS_WRITE) %}<button class="btn btn-primary" data-open="add-host">{{ icon("plus") }} Add host</button>{% endif %}
     {% endcall %}
   {% endif %}

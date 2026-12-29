@@ -6,12 +6,13 @@
   {% if not h %}
   <div class="field span-2">
     <label for="hf-os">Operating system</label>
-    <select class="input" id="hf-os" name="os_type">
-      <option value="ubuntu" selected>Ubuntu</option>
+    <select class="input" id="hf-os" name="os_type" data-fill>
+      <option value="ubuntu" selected data-fill-username="deploy" data-fill-deploy_root="/opt/slipway">Ubuntu</option>
+      <option value="unraid" data-set-setup="existing" data-fill-username="root" data-fill-deploy_root="/mnt/user/appdata">Unraid</option>
     </select>
-    <span class="help">Ubuntu for now. Slipway uses it to set up a new server.</span>
+    <span class="help" data-show-when="os_type=unraid">Slipway connects to Unraid as it is: Docker must be on in Unraid's settings, and SSH in Settings, Management Access. Unraid lets only <code>root</code> sign in over SSH.</span>
   </div>
-  <div class="field span-2">
+  <div class="field span-2" data-show-when="os_type=ubuntu">
     <span class="label-text">Server</span>
     <div class="choice-grid">
       <label class="choice"><input type="radio" name="setup" value="new"><span><strong>New server</strong><small>Sign in once with an admin password. Slipway creates the SSH user, adds its key and installs Docker.</small></span></label>
@@ -54,9 +55,12 @@
     </div>
   </div>
   <div class="field span-2">
-    <label for="hf-root">Deploy root</label>
+    <label for="hf-root">Default folder for instances</label>
     <input class="input mono" id="hf-root" name="deploy_root" value="{{ h.deploy_root if h else '/opt/slipway' }}">
-    <span class="help">Where Slipway keeps releases on the host. The SSH user must own it and be in the <code>docker</code> group.{% if h %} Changing it moves the files of instances deployed here; their containers keep running.{% endif %} On Unraid, use a folder under <code>/mnt/user/appdata</code>: Unraid clears <code>/opt</code> when it restarts.</span>
+    <span class="help">New instances, and ones migrated here, go in <code>&lt;this folder&gt;/&lt;instance name&gt;</code> unless you give one a folder of its own.{% if h %} Changing it moves the files of instances deployed here; their containers keep running.{% endif %}
+      {%- if not h %}<span data-show-when="os_type=ubuntu"> The SSH user must own it and be in the <code>docker</code> group.</span><span data-show-when="os_type=unraid"> Keep it under <code>/mnt/user</code>: Unraid clears <code>/opt</code> and most other folders when it restarts.</span>
+      {%- elif h.os_type == "unraid" or (h.os_info or "").startswith("Unraid") %} Keep it under <code>/mnt/user</code>: Unraid clears <code>/opt</code> and most other folders when it restarts.
+      {%- else %} The SSH user must own it and be in the <code>docker</code> group.{% endif %}</span>
   </div>
   <div class="field span-2">
     <label for="hf-proxy">Address for the reverse proxy <span class="subtle">(optional)</span></label>
