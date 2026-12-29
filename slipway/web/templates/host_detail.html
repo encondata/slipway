@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import icon, badge, meter, slot_chip %}
+{% from "_macros.html" import icon, badge, meter, disk_meters, slot_chip %}
 {% block title %}{{ host.name }}{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -41,10 +41,11 @@
 
 {% if root_in_ram %}
 <div class="callout warning">{{ icon("alert") }}<div><strong>Unraid clears {{ host.deploy_root }} when it restarts.</strong> Only <code>/mnt</code> and <code>/boot</code> survive a restart, so releases and settings kept there are lost.
-  {% if hv.off.move_root %}{{ hv.off.move_root }}.{% elif auth.can(Perm.HOSTS_WRITE) %}Edit the host and set the deploy root to a folder under <code>/mnt/user</code>, such as <code>/mnt/user/appdata</code>: Slipway moves the instances deployed here.{% endif %}</div></div>
+  {% if hv.off.move_root %}{{ hv.off.move_root }}.{% elif auth.can(Perm.HOSTS_WRITE) %}Edit the host and set the default folder to one under <code>/mnt/user</code>, such as <code>/mnt/user/appdata</code>: Slipway moves the instances deployed here.{% endif %}</div></div>
 {% endif %}
 
-{% set can_setup = auth.can(Perm.HOSTS_WRITE) and not hv.made and host.auth_method == "key" and host.public_key and not host.setup_running %}
+{% set unraid = host.os_type == "unraid" or (host.os_info or "").startswith("Unraid") %}
+{% set can_setup = auth.can(Perm.HOSTS_WRITE) and not hv.made and not unraid and host.auth_method == "key" and host.public_key and not host.setup_running %}
 {% if host.setup_status and host.setup_status != "succeeded" %}
 <section class="card" data-host-setup="/api/v1/hosts/{{ host.id }}/setup" data-status="{{ host.setup_status }}">
   <div class="card-head"><span class="head-icon accent">{{ icon("terminal", "i-lg") }}</span>
@@ -70,8 +71,15 @@
   <div class="card-body stack" style="gap: 14px">
     <div><strong>1.</strong> On the host, as <code>{{ host.username }}</code>, add this line to <code>~/.ssh/authorized_keys</code>:</div>
     <div class="copy-row"><pre class="code" id="pubkey">{{ host.public_key }}</pre><button class="btn" data-copy-target="#pubkey">{{ icon("copy") }} Copy</button></div>
+    {% if unraid %}
+    {# Unraid signs in as root, runs its own Docker, and its shares already exist: only the key is missing. /root/.ssh is
+       on the flash drive (Unraid 6.9 and later), so the key survives a restart. #}
+    <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys</pre><button class="btn" data-copy-target="#install-cmd">{{ icon("copy") }} Copy</button></div>
+    <div class="muted">Run it in Unraid's web terminal. SSH must be on (Settings, Management Access) and Docker running. Instances that use a compose file also need the Docker Compose Manager plugin from the Apps tab.</div>
+    {% else %}
     <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
 sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shquote }} {{ host.deploy_root|shquote }} && sudo usermod -aG docker {{ host.username|shquote }}</pre><button class="btn" data-copy-target="#install-cmd">{{ icon("copy") }} Copy</button></div>
+    {% endif %}
     <div><strong>2.</strong> Click <em>Verify connection</em>. Slipway records the server's host key fingerprint and refuses to connect if it ever changes.</div>
     {% if can_setup and not host.setup_status %}
     <div class="row wrap"><span class="muted">On an Ubuntu server, Slipway can do this for you, and install Docker, with a one-time admin login.</span>
@@ -118,13 +126,14 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
       <div class="grid grid-2" style="gap: 18px; margin-bottom: 18px">
         {{ meter("CPU load (" ~ host.metrics.cpus ~ " cores)", host.metrics.cpu_percent) }}
         {{ meter("Memory (" ~ (host.metrics.mem_total_mb / 1024)|round(1) ~ " GB)", host.metrics.mem_percent) }}
+        {{ disk_meters(host.metrics, long=True) }}
       </div>
       {% endif %}
       <dl class="kv">
         <dt>{{ icon("box", "i-sm") }} Docker</dt><dd class="mono">{{ host.docker_version or "—" }}</dd>
         <dt>{{ icon("terminal", "i-sm") }} OS</dt><dd>{{ host.os_info or "—" }}</dd>
         <dt>{{ icon("instances", "i-sm") }} Running containers</dt><dd>{{ host.metrics.containers_running if host.metrics.containers_running is defined else "—" }}</dd>
-        <dt>{{ icon("database", "i-sm") }} Deploy root</dt><dd class="mono">{{ host.deploy_root }}</dd>
+        <dt>{{ icon("database", "i-sm") }} Default folder</dt><dd class="mono">{{ host.deploy_root }}</dd>
         {% if host.proxy_address or host.lan_address %}
         <dt>{{ icon("globe", "i-sm") }} Proxy address</dt><dd class="mono">{{ host.upstream_address }}</dd>
         <dt>{{ icon("globe", "i-sm") }} LAN address</dt><dd class="mono">{{ host.client_address }}</dd>

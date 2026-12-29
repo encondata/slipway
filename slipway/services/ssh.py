@@ -110,6 +110,7 @@ class SSHTarget:
     password: str | None = None
     pinned_host_key: str | None = None
     owned: bool = False  # a host an environment made (a droplet or a VM): its key can't be entered by hand
+    deploy_root: str | None = None  # read only by ``probe``, which measures the disk it is on
 
     @classmethod
     def from_host(cls, host: Host, *, building: bool = False) -> SSHTarget:
@@ -126,6 +127,7 @@ class SSHTarget:
             password=host.password if host.auth_method == "password" else None,
             pinned_host_key=host.host_key,
             owned=getattr(host, "owner_environment_id", None) is not None,
+            deploy_root=getattr(host, "deploy_root", None),
         )
 
 
@@ -134,6 +136,16 @@ def host_is_built(host: Host) -> bool:
     ``ssh``): an ssh host always is; a provider's host only once its phase is ``ready``."""
     provider = getattr(host, "provider", None) or "ssh"
     return provider == "ssh" or (getattr(host, "provider_state", None) or {}).get("phase") == "ready"
+
+
+@dataclass(frozen=True)
+class DiskUse:
+    """One filesystem, from a line of ``df -Pk``. The sizes are None when only the percentage could be read."""
+
+    percent: float
+    total_mb: int | None = None
+    free_mb: int | None = None
+    filesystem: str = ""  # tells two filesystems apart
 
 
 @dataclass
@@ -149,6 +161,11 @@ class ProbeResult:
     docker_error: str | None
     containers_running: int
     disk_percent: float | None = None  # use of the disk holding Docker's data (or /); None when unknown
+    disk_total_mb: int | None = None
+    disk_free_mb: int | None = None
+    # The disk behind the deploy root, only when it isn't the one above (Unraid keeps Docker's data in an image
+    # file, and instances' folders on the array).
+    root_disk: DiskUse | None = None
 
     @property
     def metrics(self) -> dict[str, float | int]:
@@ -161,6 +178,12 @@ class ProbeResult:
         }
         if self.disk_percent is not None:
             metrics["disk_percent"] = round(self.disk_percent, 1)
+            if self.disk_total_mb is not None and self.disk_free_mb is not None:
+                metrics.update(disk_total_mb=self.disk_total_mb, disk_free_mb=self.disk_free_mb)
+        if self.root_disk is not None:
+            metrics["root_disk_percent"] = round(self.root_disk.percent, 1)
+            if self.root_disk.total_mb is not None and self.root_disk.free_mb is not None:
+                metrics.update(root_disk_total_mb=self.root_disk.total_mb, root_disk_free_mb=self.root_disk.free_mb)
         return metrics
 
 
@@ -739,10 +762,21 @@ grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null; echo '{_SEP}'
 docker version --format '{{{{.Server.Version}}}}' 2>&1; echo "rc=$?"; echo '{_SEP}'
 docker ps -q 2>/dev/null | wc -l; echo '{_SEP}'
 d=$(docker info -f '{{{{.DockerRootDir}}}}' 2>/dev/null | head -n 1); case "$d" in /*) [ -d "$d" ] || d=/ ;; *) d=/ ;; esac
-{{ df -P "$d" 2>/dev/null || df -P / 2>/dev/null; }} | tail -n 1
+{{ df -Pk "$d" 2>/dev/null || df -Pk / 2>/dev/null; }} | tail -n 1
 """.strip()
-# df -P's capacity column ("45%") followed by the mount point.
-_DF_CAPACITY = re.compile(r"\s(\d{1,3})%\s+/")
+# The disk of the deploy root, or of its nearest parent that exists. ``timeout`` keeps a dead network mount there
+# from failing the whole check; without the command the disk is just not shown.
+_ROOT_DISK = 'd=$1; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; df -Pk "$d" | tail -n 1'
+_PERCENT = re.compile(r"[0-9]{1,3}%")
+_BLOCKS = re.compile(r"[0-9]{1,18}")
+
+
+def probe_command(deploy_root: str | None) -> str:
+    """``PROBE_COMMAND``, with the deploy root's disk as an eighth part when there is a deploy root."""
+    if not deploy_root or not deploy_root.startswith("/"):
+        return PROBE_COMMAND
+    return (f"{PROBE_COMMAND}\necho '{_SEP}'\n"
+            f"timeout -s KILL 5 sh -c {shlex.quote(_ROOT_DISK)} sh {shlex.quote(deploy_root)} 2>/dev/null")
 
 
 def _first_int(text: str, default: int = 0) -> int:
@@ -758,21 +792,32 @@ def _first_float(text: str) -> float:
     return value if math.isfinite(value) and value >= 0 else 0.0
 
 
-def _disk_percent(df_line: str) -> float | None:
-    """The capacity from the last line of ``df -P``; None if it cannot be read."""
+def _disk_use(df_line: str) -> DiskUse | None:
+    """The filesystem on the last line of ``df -Pk`` (device, total, used, free, capacity, mount point); None if it
+    cannot be read. The device and the mount point may hold spaces."""
     lines = df_line.splitlines()
-    match = _DF_CAPACITY.search(" " + lines[-1]) if lines else None
-    if match is None:
-        return None
-    value = int(match.group(1))
-    return float(value) if value <= 100 else None
+    words = lines[-1].split() if lines else []
+    for i in range(len(words) - 1):
+        if not _PERCENT.fullmatch(words[i]) or not words[i + 1].startswith("/"):
+            continue
+        percent = int(words[i][:-1])
+        if percent > 100:
+            return None
+        blocks = words[i - 3:i] if i > 3 else []
+        if not blocks or not all(_BLOCKS.fullmatch(b) for b in blocks):
+            return DiskUse(float(percent))
+        device = " ".join(words[:i - 3])
+        # A block device is one filesystem wherever it is mounted; "tmpfs", "shfs" and the like need the mount point.
+        filesystem = device if device.startswith("/dev/") else f"{device} {' '.join(words[i + 1:])}"
+        return DiskUse(float(percent), int(blocks[0]) // 1024, int(blocks[2]) // 1024, filesystem)
+    return None
 
 
 def parse_probe(output: str, host_key: str) -> ProbeResult:
     """Parse PROBE_COMMAND output. Never raises: the output comes from the remote machine."""
     parts = [p.strip() for p in output.split(_SEP)]
-    parts += [""] * (7 - len(parts))
-    os_info, nproc_s, loadavg, meminfo, docker_s, containers_s, df_s = parts[:7]
+    parts += [""] * (8 - len(parts))
+    os_info, nproc_s, loadavg, meminfo, docker_s, containers_s, df_s, root_df_s = parts[:8]
 
     cpus = max(1, _first_int(nproc_s, 1))
     load1 = _first_float(loadavg)
@@ -794,6 +839,9 @@ def parse_probe(output: str, host_key: str) -> ProbeResult:
     else:
         docker_version = None
         docker_error = clip("\n".join(docker_out) or "docker not found", 500)
+    disk, root_disk = _disk_use(df_s), _disk_use(root_df_s)
+    if disk is not None and root_disk is not None and disk.filesystem == root_disk.filesystem:
+        root_disk = None
     return ProbeResult(
         host_key=host_key,
         fingerprint=fingerprint(host_key),
@@ -805,7 +853,10 @@ def parse_probe(output: str, host_key: str) -> ProbeResult:
         docker_version=docker_version,
         docker_error=docker_error,
         containers_running=_first_int(containers_s),
-        disk_percent=_disk_percent(df_s),
+        disk_percent=disk.percent if disk else None,
+        disk_total_mb=disk.total_mb if disk else None,
+        disk_free_mb=disk.free_mb if disk else None,
+        root_disk=root_disk,
     )
 
 
@@ -813,5 +864,5 @@ async def probe(target: SSHTarget) -> ProbeResult:
     """Connect (pinning the host key if none is stored yet) and gather health information."""
     async with open_session(target, allow_unpinned=True) as session:
         host_key = session.server_host_key()
-        _, output = await session.run(PROBE_COMMAND, check=False, timeout=30)
+        _, output = await session.run(probe_command(target.deploy_root), check=False, timeout=30)
     return parse_probe(output, host_key)

@@ -369,7 +369,8 @@
         </div>
         <div class="field">
           <label for="migrate-dir">Folder on the new host <span class="subtle">(optional)</span></label>
-          <input class="input mono" id="migrate-dir" name="deploy_dir" placeholder="&lt;deploy root&gt;/{{ instance.slug }}" autocapitalize="off" spellcheck="false" data-migrate-input>
+          <input class="input mono" id="migrate-dir" name="deploy_dir" placeholder="&lt;default folder&gt;/{{ instance.slug }}" autocapitalize="off" spellcheck="false" data-migrate-input>
+          <span class="help">Leave it empty to use the new host's default folder.</span>
         </div>
       </div>
       <div class="stack" style="gap: 10px" data-migrate-plan hidden></div>

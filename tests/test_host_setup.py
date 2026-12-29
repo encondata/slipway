@@ -203,6 +203,22 @@ async def test_existing_server_ignores_the_admin_login(admin_client):
     assert not provisioning.runner.running(uuid.UUID(resp.json()["id"]))
 
 
+async def test_unraid_is_added_as_it_is(admin_client):
+    body = {"name": "tower", "hostname": "10.0.0.5", "username": "root", "os_type": "unraid"}
+    resp = await admin_client.post("/api/v1/hosts", json=body)
+    assert resp.status_code == 201, resp.text
+    host = resp.json()
+    assert (host["os_type"], host["deploy_root"], host["setup_status"]) == ("unraid", "/mnt/user/appdata", None)
+    # A folder that was picked is kept.
+    resp = await admin_client.post("/api/v1/hosts", json=body | {"name": "tower2", "deploy_root": "/mnt/cache/apps"})
+    assert resp.json()["deploy_root"] == "/mnt/cache/apps"
+    # Slipway never runs its Ubuntu setup on it, when it is added or later.
+    resp = await admin_client.post("/api/v1/hosts", json=_new_host(22, name="tower3", os_type="unraid"))
+    assert resp.status_code == 400 and "existing server" in resp.text
+    resp = await admin_client.post(f"/api/v1/hosts/{host['id']}/setup", json={"admin_password": "x"})
+    assert resp.status_code == 400 and "only set up Ubuntu" in resp.text
+
+
 async def test_host_changes_wait_for_a_running_setup(admin_client):
     resp = await admin_client.post("/api/v1/hosts", json={"name": "busy", "hostname": "10.0.0.9", "username": "deploy"})
     host_id = resp.json()["id"]
@@ -237,9 +253,32 @@ async def test_setup_needs_a_key_host(admin_client):
 
 async def test_add_dialog_offers_os_and_new_or_existing(admin_client):
     page = (await admin_client.get("/hosts")).text
-    assert 'name="os_type"' in page and '<option value="ubuntu" selected>Ubuntu</option>' in page
+    assert 'name="os_type"' in page and '<option value="ubuntu" selected ' in page
     assert 'name="setup" value="new"' in page and 'name="setup" value="existing" checked' in page
     assert 'data-show-when="setup=existing auth_method=key"' in page
+
+
+async def test_add_dialog_offers_unraid(admin_client):
+    page = (await admin_client.get("/hosts")).text
+    option = page[page.index('<option value="unraid"'):].split(">", 1)[0]
+    assert 'data-set-setup="existing"' in option and 'data-fill-username="root"' in option
+    assert 'data-fill-deploy_root="/mnt/user/appdata"' in option
+    assert "Default folder for instances" in page
+
+
+async def test_unraid_host_page_only_asks_for_the_key(admin_client):
+    async def page(**kw) -> str:
+        body = {"name": kw["os_type"], "hostname": "10.0.0.5", "username": "root"} | kw
+        host = (await admin_client.post("/api/v1/hosts", json=body)).json()
+        return (await admin_client.get(f"/hosts/{host['id']}")).text
+
+    # No sudo, docker group or chown (the appdata share belongs to nobody), and no one-time setup.
+    unraid = await page(os_type="unraid")
+    assert "authorized_keys" in unraid and "Docker Compose Manager" in unraid
+    assert "usermod" not in unraid and "sudo chown" not in unraid and 'id="setup-host"' not in unraid
+    ubuntu = await page(os_type="ubuntu", username="deploy")
+    assert "usermod -aG docker deploy" in ubuntu and "Docker Compose Manager" not in ubuntu
+    assert 'id="setup-host"' in ubuntu
 
 
 async def test_host_page_shows_a_failed_setup_with_retry(admin_client):

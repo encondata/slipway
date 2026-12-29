@@ -102,6 +102,59 @@ def test_disk_use_with_spaces_in_the_mount_point():
     assert ssh.parse_probe(_probe_output("/dev/sdb1 100 7 93 7% /mnt/user/app data"), KEY).disk_percent == 7.0
 
 
+def test_disk_sizes_come_with_the_percentage():
+    metrics = ssh.parse_probe(_probe_output(), KEY).metrics
+    assert (metrics["disk_total_mb"], metrics["disk_free_mb"]) == (100000, 56054)
+    # A line whose sizes can't be read still gives the percentage.
+    metrics = ssh.parse_probe(_probe_output("overlay - - - 12% /"), KEY).metrics
+    assert metrics["disk_percent"] == 12.0 and "disk_total_mb" not in metrics
+
+
+@pytest.mark.parametrize(("docker", "root", "shown"), [
+    # Unraid: Docker's data in docker.img, the default folder on the array.
+    ("/dev/loop2 20971520 15728640 5242880 75% /var/lib/docker", "shfs 1048576000 524288000 524288000 50% /mnt/user", True),
+    ("//nas/my share 2048 1024 1024 50% /srv/a b", "//nas/other 2048 1024 1024 50% /srv/c", True),
+    # The same disk, also when it is mounted twice, is shown once.
+    ("/dev/sda1 2048 1024 1024 50% /", "/dev/sda1 2048 1024 1024 50% /", False),
+    ("/dev/sda1 2048 1024 1024 50% /", "/dev/sda1 2048 1024 1024 50% /opt", False),
+    ("/dev/sda1 2048 1024 1024 50% /", "", False),
+])
+def test_the_default_folders_disk_is_shown_when_it_is_another_one(docker, root, shown):
+    metrics = ssh.parse_probe(_probe_output(docker) + f"::slipway::\n{root}\n", KEY).metrics
+    assert ("root_disk_percent" in metrics) is shown and "disk_percent" in metrics
+    if root.startswith("shfs"):
+        assert (metrics["root_disk_percent"], metrics["root_disk_total_mb"], metrics["root_disk_free_mb"]) == (
+            50.0, 1024000, 512000)
+
+
+def test_probe_command_measures_the_default_folder(tmp_path):
+    assert ssh.probe_command(None) == ssh.PROBE_COMMAND
+    assert "'/mnt/user/app; reboot'" in ssh.probe_command("/mnt/user/app; reboot")  # quoted
+    subprocess.run(["sh", "-n", "-c", ssh.probe_command("/mnt/user/appdata")], check=True)
+    # A folder that isn't there yet: the disk of its nearest parent.
+    run = subprocess.run(["sh", "-c", ssh._ROOT_DISK, "sh", str(tmp_path / "not" / "yet")], capture_output=True, text=True,
+                         timeout=20)
+    disk = ssh._disk_use(run.stdout)
+    assert disk is not None and disk.total_mb and disk.free_mb is not None
+
+
+async def test_host_pages_show_disk_space(admin_client):
+    base = {"cpus": 4, "mem_total_mb": 8192, "cpu_percent": 5.0, "mem_percent": 20.0}
+    one = base | {"disk_percent": 44.0, "disk_total_mb": 102400, "disk_free_mb": 51200}
+    host_id = await _add_host("one", metrics=one)
+    two_id = await _add_host("two", metrics=one | {
+        "root_disk_percent": 60.0, "root_disk_total_mb": 10 * 1024 * 1024, "root_disk_free_mb": 4 * 1024 * 1024})
+    await _add_host("old", metrics=base | {"disk_percent": 71.0})  # checked before sizes were kept
+    for url in ("/hosts", "/"):
+        page = (await admin_client.get(url)).text
+        assert "<th>Disk</th>" in page
+        assert "<span>50 GiB free</span>" in page and "<span>Disk</span><b>71%</b>" in page
+        assert "<span>Docker 50 GiB free</span>" in page and "<span>Folder 4 TiB free</span>" in page
+    assert "Disk (50 GiB free of 100 GiB)" in (await admin_client.get(f"/hosts/{host_id}")).text
+    page = (await admin_client.get(f"/hosts/{two_id}")).text
+    assert "Docker disk (50 GiB free of 100 GiB)" in page and "Default folder disk (4 TiB free of 10 TiB)" in page
+
+
 def test_probe_result_without_disk_keeps_the_old_metrics():
     assert ssh.ProbeResult(host_key=KEY, fingerprint="x", os_info="", cpus=1, cpu_percent=0, mem_total_mb=0,
                            mem_percent=0, docker_version=None, docker_error=None, containers_running=0).metrics == {

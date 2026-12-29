@@ -311,9 +311,9 @@ class HostCreate(_HostFields):
     port: int = Field(22, ge=1, le=65535)
     # "generate" asks Slipway to create an ed25519 key pair and show the public key.
     auth_method: Literal["generate", "key", "password"] = "generate"
-    os_type: Literal["ubuntu"] = "ubuntu"
+    os_type: Literal["ubuntu", "unraid"] = "ubuntu"
     # "existing": the SSH user and Docker are set up already. "new": Slipway signs in once with the admin
-    # login below and sets the server up itself (user, its own generated key, Docker, deploy root).
+    # login below and sets the server up itself (user, its own generated key, Docker, deploy root). Ubuntu only.
     setup: Literal["existing", "new"] = "existing"
     admin_username: AdminUser | None = None
     admin_password: AdminPassword | None = None

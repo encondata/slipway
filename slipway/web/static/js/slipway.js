@@ -9,7 +9,8 @@
  *   <div data-load="/api/v1/..." data-render="containers|unmanaged|host_ports|host_shares|logs|readme">
  *   <button data-claim="<n>"> in the unmanaged list opens #claim-dialog filled from that group
  *   <button data-copy="text"> / data-copy-target="#el"
- *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields)
+ *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields;
+ *                                                          data-set-<field> sets it even over what the user picked)
  *   <form data-once>                                       (after it succeeds its submit button stays disabled)
  *   <button data-update-target data-branch=.. data-sha=..> opens #update-confirm filled from its data-*
  *   <section data-update-run="<run id>">                   (follows an upgrade of Slipway: steps, status, log)
@@ -1714,9 +1715,10 @@
     const opt = sel.selectedOptions[0];
     if (!opt || !sel.form) return;
     Array.from(opt.attributes).forEach((attr) => {
-      if (!attr.name.startsWith("data-fill-")) return;
-      const fields = $$(`[name="${attr.name.slice(10)}"]`, sel.form);
-      if (fields.some((f) => f.dataset.edited !== undefined)) return; // keep what the user typed or picked
+      const [, verb, name] = attr.name.match(/^data-(fill|set)-(.+)$/) || [];
+      if (!name) return;
+      const fields = $$(`[name="${name}"]`, sel.form);
+      if (verb === "fill" && fields.some((f) => f.dataset.edited !== undefined)) return; // keep what the user typed or picked
       fields.forEach((f) => { if (f.type === "radio") f.checked = f.value === attr.value; else f.value = attr.value; });
     });
   }
@@ -1763,13 +1765,13 @@
       set("name", data.name);
       const dirInput = field("deploy_dir");
       if (dirInput) {
-        // The default folder is <deploy root>/<slug>; a saved instance keeps its slug when renamed.
+        // The default folder is <the host's deploy root>/<slug>; a saved instance keeps its slug when renamed.
         const slug = dirInput.dataset.slug || (data.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
         const root = host && host.dataset.root ? host.dataset.root.replace(/\/+$/, "") : "";
         const fallback = root ? `${root}/${slug || "<name>"}` : "";
         if (!dirInput.dataset.slug || !dirInput.placeholder) {
           dirInput.placeholder = fallback;
-          $$("[data-folder-default]", form).forEach((n) => { n.textContent = fallback || "the host's deploy root / instance name"; });
+          $$("[data-folder-default]", form).forEach((n) => { n.textContent = fallback || "the host's default folder / instance name"; });
         }
         const folder = dirInput.value.trim() || dirInput.placeholder;
         set("folder", folder);

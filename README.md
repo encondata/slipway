@@ -22,7 +22,7 @@ vanilla JS (no Node build) · **asyncssh** · shipped as a **Docker** image.
 | Accounts | Email/password (Argon2), GitHub OAuth sign-in, link/unlink GitHub, server-side sessions, CSRF protection, login and sign-up rate limiting, personal API tokens (`Authorization: Bearer slipway_pat_…`) that admins can list and revoke |
 | Permissions | Role-based: built-in `admin`, `maintainer`, `developer`, `viewer` + custom roles; users can hold several roles; no privilege escalation (you can only grant, remove or manage what you hold: `users:write` only reaches users whose every permission you also have); last-admin protection; the UI only shows what your roles allow |
 | Repositories | Sync from GitHub (owner, collaborator, org repos), add any public repository by its URL (no GitHub account needed), detect `Dockerfile` / compose file, README preview, branch picker. Repositories are addressed by their GitHub id, so renames and transfers are followed and a repository re-created under an old name is never deployed |
-| Hosts | Add Linux/Docker hosts; Slipway generates an ed25519 key (or use your own key / password); SSH host key pinned on first check (TOFU) and enforced afterwards; health: CPU, RAM, Docker version, containers; background polling (each host checked independently); list containers Slipway did not deploy and claim them as instances |
+| Hosts | Add Linux/Docker hosts, Unraid included; Slipway generates an ed25519 key (or use your own key / password); SSH host key pinned on first check (TOFU) and enforced afterwards; health: CPU, RAM, disk space, Docker version, containers; background polling (each host checked independently); list containers Slipway did not deploy and claim them as instances |
 | Instances | Repo + branch + host + Dockerfile, docker compose, an app described by its `slipway.yml`, *or* a public container image ([docs/community-apps.md](docs/community-apps.md)); encrypted env vars, port and volume mappings; deploy, start/stop/restart, live `docker ps`, container logs, destroy; migrate a Dockerfile or compose instance to another host |
 | Deployments | Source tarball fetched by Slipway and uploaded over SFTP (your GitHub token never touches the host), build output streamed live into the UI, a fresh release directory per deployment with `current` switched only after a successful build, old releases plus superseded images pruned, build logs capped at about 1 MB (start and end kept) |
 | Analytics | Over the last 7, 30 or 90 days: deploy count, success rate, median and p90 deploy time and time to recover, each against the previous period; deploys per day by outcome; per instance (with the ones still failing marked), recent failures with their first error line, and who deployed. Per host: CPU load, memory and Docker disk use over time, from a sample stored at every successful health check (raw samples kept 8 days, hourly averages and peaks 400 days; `SLIPWAY_METRICS_RETENTION_INTERVAL` sets how often old samples are rolled up, 0 turns it off). Charts are drawn by Slipway itself, with tooltips and a table view; `GET /api/v1/analytics/deploys` and `/hosts` return the same numbers |
@@ -149,6 +149,19 @@ Containers keep running and named volumes are not touched. An old directory a co
 bind-mounts from is kept, with a note to redeploy that instance and delete it. If a copy fails, the
 copies are removed and nothing changes. Change the deploy root on its own, not together with the
 address or sign-in, and not while a deployment runs.
+
+**Each host's default folder** is its deploy root (*Default folder for instances* when you add or edit the host,
+`deploy_root` in the API). A new instance, and one migrated to the host, goes in `<default folder>/<slug>` unless it
+is given a folder of its own.
+
+**Disk space** on the host pages is that of the disk holding Docker's data. When the default folder is on another
+disk (the array on Unraid, say) both are shown.
+
+**Adding an Unraid server:** pick *Unraid* as the operating system in **Add Host**. The SSH user becomes `root` (the
+only one Unraid lets sign in) and the default folder `/mnt/user/appdata`. Turn on Docker, and SSH under Settings →
+Management Access, then paste the command Slipway shows into Unraid's web terminal; it only authorizes Slipway's key,
+which Unraid 6.9 and later keep on the flash drive. Instances that use a compose file also need the Docker Compose
+Manager plugin (Apps tab). The one-time admin login is for new Ubuntu servers only.
 
 **Unraid** keeps only `/mnt` and `/boot` across a restart; the rest of the filesystem lives in RAM. Slipway
 recognizes Unraid when it checks the host (`/etc/unraid-version`). A new Unraid host whose deploy root is still

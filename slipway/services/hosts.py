@@ -23,7 +23,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from slipway.core.config import get_settings
 from slipway.db.base import utcnow
 from slipway.db.session import session_scope
-from slipway.models import Environment, Host, HostAuthMethod, HostStatus, Instance, InstanceStatus, Machine, User
+from slipway.models import (
+    Environment,
+    Host,
+    HostAuthMethod,
+    HostOS,
+    HostStatus,
+    Instance,
+    InstanceStatus,
+    Machine,
+    User,
+)
 from slipway.services import audit, cloudinit, host_metrics, ssh, tideline
 
 log = logging.getLogger(__name__)
@@ -119,6 +129,11 @@ async def check_host(
 
 DEFAULT_DEPLOY_ROOT = "/opt/slipway"
 UNRAID_DEPLOY_ROOT = "/mnt/user/appdata"
+
+
+def default_deploy_root(os_type: str | None) -> str:
+    """The deploy root of a host added without one."""
+    return UNRAID_DEPLOY_ROOT if os_type == HostOS.UNRAID else DEFAULT_DEPLOY_ROOT
 
 
 async def _unraid_deploy_root(db: AsyncSession, host: Host, *, actor: User | None, request: Request | None) -> None:
