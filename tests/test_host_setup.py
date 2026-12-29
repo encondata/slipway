@@ -1,4 +1,4 @@
-"""Setting up a new Ubuntu server: a one-time admin login, then the host's own user, key and Docker."""
+"""Setting up a server with a one-time admin login: a new Ubuntu one gets its own user, key and Docker; Unraid the key."""
 
 from __future__ import annotations
 
@@ -91,8 +91,67 @@ def test_script_quotes_values_and_announces_every_step():
 
 
 def test_script_is_valid_posix_sh():
-    for script in (provisioning.ubuntu_script(username="deploy", public_key="ssh-ed25519 AAAA c", deploy_root="/opt/slipway"),):
+    for script in (provisioning.ubuntu_script(username="deploy", public_key="ssh-ed25519 AAAA c", deploy_root="/opt/slipway"),
+                   provisioning.unraid_script(public_key="ssh-ed25519 AAAA c", deploy_root="/mnt/user/appdata")):
         subprocess.run(["sh", "-n", "-c", provisioning.as_root(script)], check=True)
+
+
+KEY = "ssh-ed25519 AAAA slipway@tower"
+
+
+def _unraid(tmp_path, *, root: str | None = None, docker: str = "exit 0", version: bool = True):
+    """Run the Unraid script for real, with its fixed paths moved under ``tmp_path`` and a ``docker`` of the test's."""
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    for name, body in (("docker", docker), ("timeout", 'shift; exec "$@"')):
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+    if version:
+        (tmp_path / "unraid-version").write_text('version="7.4.0"\n')
+    boot = tmp_path / "boot" / "config" / "ssh" / "root"
+    boot.parent.mkdir(parents=True, exist_ok=True)
+    if not (tmp_path / "dot-ssh").is_symlink():
+        (tmp_path / "dot-ssh").symlink_to(boot)  # as on Unraid; the folder itself may be missing
+    script = provisioning.unraid_script(public_key=KEY, deploy_root=root or str(tmp_path / "appdata"))
+    script = script.replace("/etc/unraid-version", str(tmp_path / "unraid-version")).replace("/root/.ssh", str(tmp_path / "dot-ssh"))
+    run = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin"})
+    return run, boot / "authorized_keys"
+
+
+def test_unraid_script_adds_the_key_once(tmp_path):
+    announced = [line.split()[1] for line in provisioning.unraid_script(public_key=KEY, deploy_root="/mnt/user/x").splitlines()
+                 if line.startswith("step ")]
+    assert [name for name, _ in provisioning.UNRAID_STEPS] == ["connect", *announced, "verify"]
+    run, keys = _unraid(tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert keys.read_text() == KEY + "\n" and "Unraid 7.4.0" in run.stdout
+    run, keys = _unraid(tmp_path)
+    assert run.returncode == 0 and keys.read_text() == KEY + "\n" and "already authorized" in run.stdout
+
+
+def test_a_key_file_without_a_last_newline_keeps_both_keys(tmp_path):
+    run, keys = _unraid(tmp_path)
+    keys.write_text("ssh-ed25519 BBBB laptop")
+    run, keys = _unraid(tmp_path)
+    assert run.returncode == 0 and keys.read_text() == f"ssh-ed25519 BBBB laptop\n{KEY}\n"
+
+
+@pytest.mark.parametrize(("kw", "reason"), [
+    ({"version": False}, "does not run Unraid"),
+    ({"docker": "exit 1"}, "Docker is not running: turn it on in Settings, Docker"),
+    ({"root": "/mnt/slipway-test-missing/appdata"}, "start the array on the Main page"),
+])
+def test_unraid_script_stops_with_a_reason(tmp_path, kw, reason):
+    run, keys = _unraid(tmp_path, **kw)
+    assert run.returncode in provisioning.STOPPED, run.stdout + run.stderr
+    assert reason in provisioning.stop_reason(run.stdout)
+    assert keys.exists() is kw.get("version", True)  # another system is left alone
+
+
+def test_unraid_script_notes_a_missing_compose(tmp_path):
+    run, _ = _unraid(tmp_path, docker='[ "$1" != compose ]')
+    assert run.returncode == 0 and "Docker Compose is not installed" in run.stdout
+    assert "Docker Compose is not installed" not in _unraid(tmp_path)[0].stdout
 
 
 def test_as_root_feeds_sudo_from_stdin():
@@ -203,6 +262,52 @@ async def test_existing_server_ignores_the_admin_login(admin_client):
     assert not provisioning.runner.running(uuid.UUID(resp.json()["id"]))
 
 
+async def test_unraid_is_set_up_with_roots_password(admin_client, admin_server, monkeypatch):
+    probed: list[ssh.SSHTarget] = []
+
+    async def fake_probe(target):
+        probed.append(target)
+        return _probe_ok(target.pinned_host_key, os_info="Unraid 7.4.0")
+
+    monkeypatch.setattr(hosts.ssh, "probe", fake_probe)
+    admin_server["reply"] = (4, f"{provisioning.STEP_MARK} docker\nDocker is not running: turn it on\n")
+    body = _new_host(admin_server["port"], name="tower", os_type="unraid", username="root")
+    body.pop("admin_username")
+    host = (await admin_client.post("/api/v1/hosts", json=body)).json()
+    assert host["setup_status"] == "running" and host["deploy_root"] == "/mnt/user/appdata"
+    await provisioning.runner.wait(uuid.UUID(host["id"]))
+    setup = (await admin_client.get(f"/api/v1/hosts/{host['id']}/setup")).json()
+    assert setup["error"] == "Setup stopped at 'Check Docker': Docker is not running: turn it on" and not probed
+    page = (await admin_client.get(f"/hosts/{host['id']}")).text
+    assert 'data-step="docker"' in page and "Check Docker" in page and 'data-step="user"' not in page
+    assert "Root password" in page and 'name="admin_username"' not in page
+
+    admin_server["reply"] = (0, f"{provisioning.STEP_MARK} key\nAuthorized Slipway's key for root\n")
+    resp = await admin_client.post(f"/api/v1/hosts/{host['id']}/setup", json={"admin_password": ADMIN_PASSWORD})
+    assert resp.status_code == 202, resp.text
+    await provisioning.runner.wait(uuid.UUID(host["id"]))
+    row = await _host(host["id"])
+    assert row.setup_status == HostSetupStatus.SUCCEEDED and row.status == HostStatus.HEALTHY and row.password is None
+    assert probed[0].username == "root" and probed[0].private_key and probed[0].password is None
+    # The Unraid script ran, not the Ubuntu one: no user, no packages, nothing given to another owner.
+    command = admin_server["commands"][-1]
+    assert row.public_key in command and "/etc/unraid-version" in command
+    assert not any(word in command for word in ("useradd", "apt-get", "usermod", "chown"))
+    async with get_sessionmaker()() as db:
+        said = [e.summary for e in await db.scalars(select(AuditEvent).where(AuditEvent.target_id == host["id"]))]
+    assert "Set up tower: SSH key for root" in said
+
+
+async def test_a_host_found_to_run_unraid_is_set_up_as_unraid(admin_client):
+    resp = await admin_client.post("/api/v1/hosts", json={"name": "old", "hostname": "10.0.0.6", "username": "root"})
+    async with get_sessionmaker()() as db:
+        host = await db.get(Host, uuid.UUID(resp.json()["id"]))
+        host.os_info = "Unraid 7.4.0"  # added as Ubuntu before Unraid was offered
+        assert provisioning.steps_for(host) == provisioning.UNRAID_STEPS
+        provisioning.begin(host)
+        assert host.os_type == "unraid"
+
+
 async def test_unraid_is_added_as_it_is(admin_client):
     body = {"name": "tower", "hostname": "10.0.0.5", "username": "root", "os_type": "unraid"}
     resp = await admin_client.post("/api/v1/hosts", json=body)
@@ -212,11 +317,10 @@ async def test_unraid_is_added_as_it_is(admin_client):
     # A folder that was picked is kept.
     resp = await admin_client.post("/api/v1/hosts", json=body | {"name": "tower2", "deploy_root": "/mnt/cache/apps"})
     assert resp.json()["deploy_root"] == "/mnt/cache/apps"
-    # Slipway never runs its Ubuntu setup on it, when it is added or later.
-    resp = await admin_client.post("/api/v1/hosts", json=_new_host(22, name="tower3", os_type="unraid"))
-    assert resp.status_code == 400 and "existing server" in resp.text
-    resp = await admin_client.post(f"/api/v1/hosts/{host['id']}/setup", json={"admin_password": "x"})
-    assert resp.status_code == 400 and "only set up Ubuntu" in resp.text
+    # A one-time login is root's, for root.
+    for wrong in ({"username": "deploy"}, {"username": "root", "admin_username": "admin"}):
+        resp = await admin_client.post("/api/v1/hosts", json=_new_host(22, name="tower3", os_type="unraid") | wrong)
+        assert resp.status_code == 400 and "only root sign in" in resp.text
 
 
 async def test_host_changes_wait_for_a_running_setup(admin_client):
@@ -261,7 +365,8 @@ async def test_add_dialog_offers_os_and_new_or_existing(admin_client):
 async def test_add_dialog_offers_unraid(admin_client):
     page = (await admin_client.get("/hosts")).text
     option = page[page.index('<option value="unraid"'):].split(">", 1)[0]
-    assert 'data-set-setup="existing"' in option and 'data-fill-username="root"' in option
+    assert 'data-fill-username="root"' in option
+    assert "Sign in once" in page and "Connect it yourself" in page
     assert 'data-fill-deploy_root="/mnt/user/appdata"' in option
     assert "Default folder for instances" in page
 
@@ -272,10 +377,10 @@ async def test_unraid_host_page_only_asks_for_the_key(admin_client):
         host = (await admin_client.post("/api/v1/hosts", json=body)).json()
         return (await admin_client.get(f"/hosts/{host['id']}")).text
 
-    # No sudo, docker group or chown (the appdata share belongs to nobody), and no one-time setup.
+    # No sudo, docker group or chown (the appdata share belongs to nobody).
     unraid = await page(os_type="unraid")
     assert "authorized_keys" in unraid and "Docker Compose Manager" in unraid
-    assert "usermod" not in unraid and "sudo chown" not in unraid and 'id="setup-host"' not in unraid
+    assert "usermod" not in unraid and "sudo chown" not in unraid and "Root password" in unraid
     ubuntu = await page(os_type="ubuntu", username="deploy")
     assert "usermod -aG docker deploy" in ubuntu and "Docker Compose Manager" not in ubuntu
     assert 'id="setup-host"' in ubuntu

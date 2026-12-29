@@ -46,7 +46,7 @@
     </tbody>
   </table></div>
   {% else %}
-    {% call empty("hosts", "No hosts yet", "Add a Linux or Unraid machine. Slipway can set up a new Ubuntu server with a one-time admin login, or connect to one that already runs Docker.") %}
+    {% call empty("hosts", "No hosts yet", "Add a Linux or Unraid machine. Slipway can set up a new Ubuntu server, or connect to Unraid, with a one-time admin login. It can also use one that already runs Docker.") %}
       {% if auth.can(Perm.HOSTS_WRITE) %}<button class="btn btn-primary" data-open="add-host">{{ icon("plus") }} Add host</button>{% endif %}
     {% endcall %}
   {% endif %}

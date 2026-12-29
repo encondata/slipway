@@ -28,6 +28,7 @@ from slipway.models import (
     Environment,
     Host,
     HostAuthMethod,
+    HostOS,
     HostStatus,
     Instance,
     InstanceStatus,
@@ -186,9 +187,15 @@ def _not_while_setting_up(host: Host) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, f"Slipway is setting up {host.name}; try again when it finishes")
 
 
-def _admin_login(username: str | None, password: str | None, ssh_user: str) -> provisioning.AdminLogin:
+def _admin_login(os_type: str, username: str | None, password: str | None, ssh_user: str) -> provisioning.AdminLogin:
     if not password:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Enter the admin password Slipway should use once to set up the server")
+    if os_type == HostOS.UNRAID:
+        if ssh_user != "root" or username not in (None, "root"):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Unraid lets only root sign in over SSH: use root as the SSH user, with root's password"
+            )
+        return provisioning.AdminLogin("root", password)
     if ssh_user == "root":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Pick a separate SSH user for Slipway to create, such as deploy, rather than root"
@@ -209,11 +216,10 @@ async def create_host(body: HostCreate, ctx: Writer, request: Request, db: DB) -
     one-time admin login (follow it with GET /hosts/{id}/setup)."""
     if await db.scalar(select(Host).where(Host.name == body.name)):
         raise HTTPException(status.HTTP_409_CONFLICT, "A host with this name already exists")
-    if body.setup == "new" and body.os_type not in provisioning.OS_LABELS:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Slipway can only set up Ubuntu servers: add this one as an existing server"
-        )
-    admin = _admin_login(body.admin_username, body.admin_password, body.username) if body.setup == "new" else None
+    admin = (
+        _admin_login(body.os_type, body.admin_username, body.admin_password, body.username)
+        if body.setup == "new" else None
+    )
     if admin is not None:
         body = body.model_copy(update={"auth_method": "generate"})  # Slipway installs its own key
     host = Host(
@@ -239,7 +245,7 @@ async def create_host(body: HostCreate, ctx: Writer, request: Request, db: DB) -
     if admin is not None:
         audit.record(
             db, "host.setup_started", actor=ctx.user, target=host, request=request,
-            summary=f"Started setting up {host.name} as {admin.username}: user {host.username}, SSH key and Docker",
+            summary=f"Started setting up {host.name} as {admin.username}: {provisioning.work_on(host)}",
         )
     await db.commit()
     if admin is not None:
@@ -265,12 +271,12 @@ async def start_setup(host_id: uuid.UUID, body: HostSetupIn, ctx: Writer, reques
             status.HTTP_400_BAD_REQUEST, "Slipway can only set up a host it signs in to with a key: switch it to a generated key first"
         )
     if host.os_type not in (None, *provisioning.OS_LABELS):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Slipway can only set up Ubuntu servers")
-    admin = _admin_login(body.admin_username, body.admin_password, host.username)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Slipway can only set up Ubuntu and Unraid servers")
+    admin = _admin_login(provisioning.os_of(host), body.admin_username, body.admin_password, host.username)
     provisioning.begin(host)
     audit.record(
         db, "host.setup_started", actor=ctx.user, target=host, request=request,
-        summary=f"Started setting up {host.name} as {admin.username}: user {host.username}, SSH key and Docker",
+        summary=f"Started setting up {host.name} as {admin.username}: {provisioning.work_on(host)}",
     )
     await db.commit()
     _start_setup(host, admin, ctx)

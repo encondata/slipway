@@ -313,7 +313,8 @@ class HostCreate(_HostFields):
     auth_method: Literal["generate", "key", "password"] = "generate"
     os_type: Literal["ubuntu", "unraid"] = "ubuntu"
     # "existing": the SSH user and Docker are set up already. "new": Slipway signs in once with the admin
-    # login below and sets the server up itself (user, its own generated key, Docker, deploy root). Ubuntu only.
+    # login below and sets the server up itself (user, its own generated key, Docker, deploy root). On Unraid the
+    # login is root's, and Slipway only adds its key.
     setup: Literal["existing", "new"] = "existing"
     admin_username: AdminUser | None = None
     admin_password: AdminPassword | None = None

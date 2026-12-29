@@ -20,8 +20,8 @@ class HostAuthMethod(StrEnum):
 
 
 class HostOS(StrEnum):
-    UBUNTU = "ubuntu"  # Slipway can set a new server up itself
-    UNRAID = "unraid"  # brings its own Docker and signs in as root: only ever added as an existing server
+    UBUNTU = "ubuntu"
+    UNRAID = "unraid"  # brings its own Docker, and only root signs in over SSH
 
 
 class HostSetupStatus(StrEnum):

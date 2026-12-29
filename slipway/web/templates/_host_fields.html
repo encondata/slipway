@@ -8,27 +8,27 @@
     <label for="hf-os">Operating system</label>
     <select class="input" id="hf-os" name="os_type" data-fill>
       <option value="ubuntu" selected data-fill-username="deploy" data-fill-deploy_root="/opt/slipway">Ubuntu</option>
-      <option value="unraid" data-set-setup="existing" data-fill-username="root" data-fill-deploy_root="/mnt/user/appdata">Unraid</option>
+      <option value="unraid" data-fill-username="root" data-fill-deploy_root="/mnt/user/appdata">Unraid</option>
     </select>
-    <span class="help" data-show-when="os_type=unraid">Slipway connects to Unraid as it is: Docker must be on in Unraid's settings, and SSH in Settings, Management Access. Unraid lets only <code>root</code> sign in over SSH.</span>
+    <span class="help" data-show-when="os_type=unraid">In Unraid, turn on Docker (Settings, Docker) and SSH (Settings, Management Access) first. Unraid lets only <code>root</code> sign in over SSH.</span>
   </div>
-  <div class="field span-2" data-show-when="os_type=ubuntu">
+  <div class="field span-2">
     <span class="label-text">Server</span>
     <div class="choice-grid">
-      <label class="choice"><input type="radio" name="setup" value="new"><span><strong>New server</strong><small>Sign in once with an admin password. Slipway creates the SSH user, adds its key and installs Docker.</small></span></label>
-      <label class="choice"><input type="radio" name="setup" value="existing" checked><span><strong>Existing server</strong><small>Docker and the SSH user are already set up.</small></span></label>
+      <label class="choice"><input type="radio" name="setup" value="new"><span data-show-when="os_type=ubuntu"><strong>New server</strong><small>Sign in once with an admin password. Slipway creates the SSH user, adds its key and installs Docker.</small></span><span data-show-when="os_type=unraid"><strong>Sign in once</strong><small>Enter root's password. Slipway adds its key and checks that Docker runs.</small></span></label>
+      <label class="choice"><input type="radio" name="setup" value="existing" checked><span data-show-when="os_type=ubuntu"><strong>Existing server</strong><small>Docker and the SSH user are already set up.</small></span><span data-show-when="os_type=unraid"><strong>Connect it yourself</strong><small>Slipway shows a command to paste into Unraid's terminal, or use a key or password you have.</small></span></label>
     </div>
   </div>
-  <div class="field" data-show-when="setup=new">
+  <div class="field" data-show-when="setup=new os_type=ubuntu">
     <label for="hf-admin-user">Admin user</label>
     <input class="input mono" id="hf-admin-user" name="admin_username" value="root" autocomplete="off" pattern="[a-z_][a-z0-9_.\-]*">
   </div>
   <div class="field" data-show-when="setup=new">
-    <label for="hf-admin-pw">Admin password</label>
+    <label for="hf-admin-pw"><span data-show-when="os_type=ubuntu">Admin password</span><span data-show-when="os_type=unraid">Root password</span></label>
     <input class="input" id="hf-admin-pw" name="admin_password" type="password" autocomplete="off" data-required-when="setup=new">
   </div>
   <div class="field span-2" data-show-when="setup=new">
-    <span class="help">Root, or a user that can use <code>sudo</code>. Slipway uses this login once to set up the server and does not store it. After that it signs in as the SSH user below, with a key it generates.</span>
+    <span class="help"><span data-show-when="os_type=ubuntu">Root, or a user that can use <code>sudo</code>. </span>Slipway uses this login once to set up the server and does not store it. After that it signs in as the SSH user below, with a key it generates.</span>
   </div>
   {% endif %}
   <div class="field">
@@ -50,7 +50,7 @@
       <input class="input" id="hf-port" name="port" type="number" min="1" max="65535" value="{{ h.port if h else 22 }}">
     </div>
     <div class="field">
-      <label for="hf-user">{% if h %}SSH user{% else %}<span data-show-when="setup=existing">SSH user</span><span data-show-when="setup=new">SSH user to create</span>{% endif %}</label>
+      <label for="hf-user">{% if h %}SSH user{% else %}<span data-show-when="setup=existing">SSH user</span><span data-show-when="setup=new os_type=unraid">SSH user</span><span data-show-when="setup=new os_type=ubuntu">SSH user to create</span>{% endif %}</label>
       <input class="input mono" id="hf-user" name="username" value="{{ h.username if h else 'deploy' }}" required>
     </div>
   </div>
