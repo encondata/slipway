@@ -302,19 +302,24 @@ async def test_api_forms_never_fall_back_to_get(admin_client, make_client):
 # ---------------------------------------------------------- host setup snippet
 
 
-async def test_host_setup_snippet_shell_quotes_the_public_key(admin_client, tmp_path):
+@pytest.mark.parametrize(("os_type", "username"), [("ubuntu", "deploy"), ("unraid", "root")])
+async def test_host_setup_snippet_shell_quotes_the_public_key(admin_client, tmp_path, os_type, username):
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash not available")
     priv, _ = ssh.generate_keypair("x'; touch \"$HOME/PWNED\"; echo '")
     host = (await admin_client.post("/api/v1/hosts", json={
-        "name": "pasted", "hostname": "10.0.0.9", "username": "deploy", "auth_method": "key", "private_key": priv})).json()
+        "name": "pasted", "hostname": "10.0.0.9", "username": username, "os_type": os_type, "auth_method": "key",
+        "private_key": priv})).json()
     page = (await admin_client.get(f"/hosts/{host['id']}")).text
     snippet = html.unescape(re.search(r'<pre class="code" id="install-cmd">(.*?)</pre>', page, re.S).group(1))
+    (tmp_path / ".ssh").mkdir()
+    keys = tmp_path / ".ssh" / "authorized_keys"
+    keys.write_text("ssh-ed25519 BBBB laptop")  # no newline at the end: the new key must not join this line
     subprocess.run([bash, "-c", snippet.splitlines()[0]], env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
                    check=True, timeout=30, capture_output=True)
     assert not (tmp_path / "PWNED").exists()
-    assert (tmp_path / ".ssh" / "authorized_keys").read_text() == host["public_key"] + "\n"
+    assert keys.read_text() == f"ssh-ed25519 BBBB laptop\n{host['public_key']}\n"
 
 
 # ----------------------------------------------------------------- slipway.js

@@ -1,9 +1,12 @@
-"""Preparing a new server: Slipway signs in once as an admin and sets the host up itself.
+"""Preparing a server: Slipway signs in once as an admin and sets the host up itself.
 
 With a one-time admin login (root, or a user that may ``sudo``), Slipway connects, pins the server's host key,
 creates the host's SSH user, authorizes Slipway's own key for it, installs Docker (Ubuntu's ``docker.io`` and
 ``docker-compose-v2`` packages, as ``machines`` does for the VMs it makes), adds the user to the ``docker`` group
 and creates the deploy root. It then checks the host as that user, with its key, like any other host.
+
+Unraid brings its own Docker and lets only root sign in over SSH, so there the login is root's: Slipway authorizes
+its key for root, checks that Docker runs and that the deploy root is on a disk, and changes nothing else.
 
 The admin password is held in memory by the setup task only: it is never stored, logged or audited. ``sudo`` gets
 it on stdin (``sudo -S``), never on a command line. Every value placed in the remote script is validated by the
@@ -44,8 +47,18 @@ STEPS: tuple[tuple[str, str], ...] = (
     ("deploy_root", "Deploy root"),
     ("verify", "Verify"),
 )
-STEP_NAMES = frozenset(name for name, _ in STEPS)
-OS_LABELS = {HostOS.UBUNTU: "Ubuntu"}
+UNRAID_STEPS: tuple[tuple[str, str], ...] = (
+    ("connect", "Connect"),
+    ("os", "Check Unraid"),
+    ("key", "Authorize key"),
+    ("docker", "Check Docker"),
+    ("deploy_root", "Default folder"),
+    ("verify", "Verify"),
+)
+STEP_NAMES = frozenset(name for name, _ in (*STEPS, *UNRAID_STEPS))
+OS_LABELS = {HostOS.UBUNTU: "Ubuntu", HostOS.UNRAID: "Unraid"}
+# The exit statuses the scripts use when they stop on purpose: the last line they printed says why.
+STOPPED = frozenset({3, 4, 5})
 LOG_MAX_CHARS = 256 * 1024
 FLUSH_SECONDS = 1.0
 SCRIPT_TIMEOUT = 30 * 60  # apt on a slow mirror, or waiting for unattended-upgrades to let go of dpkg
@@ -63,7 +76,36 @@ class SetupError(RuntimeError):
     pass
 
 
+def os_of(host: Host) -> HostOS:
+    """The system to set ``host`` up as: the one picked, unless a check found it runs Unraid."""
+    if host.os_type == HostOS.UNRAID or (host.os_info or "").startswith("Unraid"):
+        return HostOS.UNRAID
+    return HostOS.UBUNTU
+
+
+def steps_for(host: Host) -> tuple[tuple[str, str], ...]:
+    return UNRAID_STEPS if os_of(host) == HostOS.UNRAID else STEPS
+
+
+def work_on(host: Host) -> str:
+    """What a setup does on ``host``, for the audit log."""
+    return "SSH key for root" if os_of(host) == HostOS.UNRAID else f"user {host.username}, SSH key and Docker"
+
+
 # ---------------------------------------------------------------------- script
+
+# Adds $key to the authorized_keys file $1. A last line that lacks its newline gets one first, or the key would
+# become part of it.
+_AUTHORIZE = r"""authorize() {
+  touch "$1"
+  if grep -qxF "$key" "$1"; then
+    echo "Slipway's key is already authorized"
+  else
+    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then echo >> "$1"; fi
+    printf '%s\n' "$key" >> "$1"
+    echo "Authorized Slipway's key for $user"
+  fi
+}"""
 
 
 def ubuntu_script(*, username: str, public_key: str, deploy_root: str) -> str:
@@ -76,8 +118,12 @@ user={q(username)}
 key={q(public_key)}
 root={q(deploy_root)}
 step() {{ echo "{STEP_MARK} $1"; }}
+{_AUTHORIZE}
 
 step os
+if [ -f /etc/unraid-version ]; then
+  echo "This is an Unraid server: remove this host, then add it again with Unraid as the operating system"; exit 3
+fi
 [ -r /etc/os-release ] || {{ echo "Cannot read /etc/os-release: this does not look like Ubuntu"; exit 3; }}
 . /etc/os-release
 if [ "${{ID:-}}" != ubuntu ]; then echo "This server runs ${{PRETTY_NAME:-an unknown system}}, not Ubuntu"; exit 3; fi
@@ -97,13 +143,7 @@ home=$(getent passwd "$user" | cut -d: -f6)
 
 step key
 install -d -m 700 -o "$user" -g "$group" "$home/.ssh"
-touch "$home/.ssh/authorized_keys"
-if grep -qxF "$key" "$home/.ssh/authorized_keys"; then
-  echo "Slipway's key is already authorized"
-else
-  printf '%s\\n' "$key" >> "$home/.ssh/authorized_keys"
-  echo "Authorized Slipway's key for $user"
-fi
+authorize "$home/.ssh/authorized_keys"
 chown "$user:$group" "$home/.ssh/authorized_keys"
 chmod 600 "$home/.ssh/authorized_keys"
 
@@ -132,6 +172,64 @@ echo "$root belongs to $user"
 """
 
 
+def unraid_script(*, public_key: str, deploy_root: str) -> str:
+    """The setup script for Unraid, run as root. Safe to run again. It adds Slipway's key, and creates the deploy
+    root when it is missing; the rest only checks."""
+    return f"""set -eu
+exec </dev/null
+user=root
+key={q(public_key)}
+root={q(deploy_root)}
+step() {{ echo "{STEP_MARK} $1"; }}
+{_AUTHORIZE}
+# Where the disk holding $1 (or its nearest parent that exists) is mounted. "/" is RAM on Unraid.
+mount_of() {{
+  d=$1
+  while [ ! -e "$d" ]; do d=$(dirname "$d"); done
+  df -P "$d" | tail -n 1 | sed 's/.*% *//'
+}}
+
+step os
+if [ ! -f /etc/unraid-version ]; then
+  echo "This server does not run Unraid: remove this host, then add it again with its own operating system"; exit 3
+fi
+. /etc/unraid-version
+echo "Unraid ${{version:-}}"
+
+step key
+# Since Unraid 6.9 /root/.ssh is a link to the boot device, whose files survive a restart. That can be a FAT disk,
+# which takes its modes from the mount: chmod may fail there, and is not needed.
+[ -d /root/.ssh ] || mkdir -p "$(readlink /root/.ssh || echo /root/.ssh)"
+chmod 700 /root/.ssh 2>/dev/null || true
+authorize /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+if [ "$(mount_of /root/.ssh)" = / ]; then
+  echo "Warning: /root/.ssh is in RAM, so Unraid forgets this key when it restarts. Add it under Users, root, too"
+fi
+
+step docker
+if ! timeout 60 docker info >/dev/null 2>&1; then
+  echo "Docker is not running: turn it on in Settings, Docker, then try again"; exit 4
+fi
+echo "Docker $(docker version --format '{{{{.Server.Version}}}}') is running"
+if docker compose version >/dev/null 2>&1; then
+  docker compose version
+else
+  echo "Note: Docker Compose is not installed. Instances that use a compose file need it: install the Docker Compose Manager plugin from the Apps tab"
+fi
+
+step deploy_root
+if [ "$(mount_of "$root")" != / ]; then
+  if [ -d "$root" ]; then echo "$root is ready"; else mkdir -p "$root"; echo "Created $root"; fi
+else
+  case "$root" in
+    /mnt/*) echo "$root is not on a disk: start the array on the Main page, or pick a folder on a disk that is there, then try again"; exit 5 ;;
+    *) echo "Warning: Unraid clears $root when it restarts. Use a default folder under /mnt/user" ;;
+  esac
+fi
+"""
+
+
 def as_root(script: str) -> str:
     """Run ``script`` as root: directly when signed in as root, otherwise with ``sudo -S`` (password on stdin)."""
     inner = "sh -c " + q(script)
@@ -150,6 +248,12 @@ def sudo_problem(output: str, admin: str) -> str | None:
     if "a terminal is required" in text or "no tty present" in text:
         return f"sudo on this server needs a terminal for {admin}: sign in as root instead"
     return None
+
+
+def stop_reason(output: str) -> str | None:
+    """The last line a script printed before it stopped on purpose (``STOPPED``)."""
+    lines = [line.strip() for line in output.splitlines() if line.strip() and not line.startswith(STEP_MARK)]
+    return ssh.clip(lines[-1], 500) if lines else None
 
 
 # ------------------------------------------------------------------------- log
@@ -231,7 +335,7 @@ async def _finish(out: SetupLog, status: HostSetupStatus, error: str | None, act
                 return
             actor = await db.get(User, actor_id) if actor_id else None
             if status == HostSetupStatus.SUCCEEDED:
-                audit.record(db, "host.setup", actor=actor, target=host, summary=f"Set up {host.name}: user {host.username}, SSH key and Docker")
+                audit.record(db, "host.setup", actor=actor, target=host, summary=f"Set up {host.name}: {work_on(host)}")
             else:
                 audit.record(
                     db, "host.setup_failed", actor=actor, target=host,
@@ -249,6 +353,11 @@ async def _setup(host_id: uuid.UUID, admin: AdminLogin, actor_id: uuid.UUID | No
         if not host.public_key:
             raise SetupError("Slipway has no key for this host")
         name, username, public_key, deploy_root = host.name, host.username, host.public_key, host.deploy_root
+        labels = dict(steps_for(host))
+        if os_of(host) == HostOS.UNRAID:
+            script = unraid_script(public_key=public_key, deploy_root=deploy_root)
+        else:
+            script = ubuntu_script(username=username, public_key=public_key, deploy_root=deploy_root)
         target = ssh.SSHTarget(
             hostname=host.hostname, port=host.port, username=admin.username, password=admin.password,
             pinned_host_key=host.host_key,
@@ -261,13 +370,15 @@ async def _setup(host_id: uuid.UUID, admin: AdminLogin, actor_id: uuid.UUID | No
             await _pin(host_id, session.server_host_key(), actor_id, out)
         else:
             out.add("The server presented the pinned host key")
-        script = ubuntu_script(username=username, public_key=public_key, deploy_root=deploy_root)
         status, output = await session.run(
             as_root(script), check=False, on_line=out.line, timeout=SCRIPT_TIMEOUT, input=admin.password + "\n",
         )
     if status != 0:
         problem = sudo_problem(output, admin.username)
-        raise SetupError(problem or f"Setup stopped at '{_label(out.step)}' (exit status {status}); see the log")
+        where = labels.get(out.step or "", out.step or "start")
+        reason = stop_reason(output) if status in STOPPED else None
+        raise SetupError(problem or (f"Setup stopped at '{where}': {reason}" if reason else
+                                     f"Setup stopped at '{where}' (exit status {status}); see the log"))
 
     await out.set_step("verify")
     out.add(f"Checking {name} as {username} with Slipway's key")
@@ -296,10 +407,6 @@ async def _pin(host_id: uuid.UUID, host_key: str, actor_id: uuid.UUID | None, ou
         host.host_key, host.host_key_fingerprint = host_key, fp
         audit.record(db, "host.key_pinned", actor=actor, target=host, summary=f"Pinned host key {fp} for {host.name}")
     out.add(f"Pinned the server's host key {fp}")
-
-
-def _label(step: str | None) -> str:
-    return dict(STEPS).get(step or "", step or "start")
 
 
 class SetupRunner:
@@ -341,7 +448,7 @@ class SetupRunner:
 
 def begin(host: Host) -> None:
     """Mark ``host`` as being set up (the caller commits, then starts the task)."""
-    host.os_type = host.os_type or HostOS.UBUNTU
+    host.os_type = os_of(host)
     host.setup_status = HostSetupStatus.RUNNING
     host.setup_step = None
     host.setup_log = ""

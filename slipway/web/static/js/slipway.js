@@ -9,8 +9,7 @@
  *   <div data-load="/api/v1/..." data-render="containers|unmanaged|host_ports|host_shares|logs|readme">
  *   <button data-claim="<n>"> in the unmanaged list opens #claim-dialog filled from that group
  *   <button data-copy="text"> / data-copy-target="#el"
- *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields;
- *                                                          data-set-<field> sets it even over what the user picked)
+ *   <select data-fill> with <option data-fill-<field>="value">   (picking an option fills untouched fields)
  *   <form data-once>                                       (after it succeeds its submit button stays disabled)
  *   <button data-update-target data-branch=.. data-sha=..> opens #update-confirm filled from its data-*
  *   <section data-update-run="<run id>">                   (follows an upgrade of Slipway: steps, status, log)
@@ -1715,10 +1714,9 @@
     const opt = sel.selectedOptions[0];
     if (!opt || !sel.form) return;
     Array.from(opt.attributes).forEach((attr) => {
-      const [, verb, name] = attr.name.match(/^data-(fill|set)-(.+)$/) || [];
-      if (!name) return;
-      const fields = $$(`[name="${name}"]`, sel.form);
-      if (verb === "fill" && fields.some((f) => f.dataset.edited !== undefined)) return; // keep what the user typed or picked
+      if (!attr.name.startsWith("data-fill-")) return;
+      const fields = $$(`[name="${attr.name.slice(10)}"]`, sel.form);
+      if (fields.some((f) => f.dataset.edited !== undefined)) return; // keep what the user typed or picked
       fields.forEach((f) => { if (f.type === "radio") f.checked = f.value === attr.value; else f.value = attr.value; });
     });
   }

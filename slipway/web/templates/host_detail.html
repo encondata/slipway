@@ -45,12 +45,12 @@
 {% endif %}
 
 {% set unraid = host.os_type == "unraid" or (host.os_info or "").startswith("Unraid") %}
-{% set can_setup = auth.can(Perm.HOSTS_WRITE) and not hv.made and not unraid and host.auth_method == "key" and host.public_key and not host.setup_running %}
+{% set can_setup = auth.can(Perm.HOSTS_WRITE) and not hv.made and host.auth_method == "key" and host.public_key and not host.setup_running %}
 {% if host.setup_status and host.setup_status != "succeeded" %}
 <section class="card" data-host-setup="/api/v1/hosts/{{ host.id }}/setup" data-status="{{ host.setup_status }}">
   <div class="card-head"><span class="head-icon accent">{{ icon("terminal", "i-lg") }}</span>
     <div><h2>{{ "Setting up " ~ host.name if host.setup_running else "Setting up " ~ host.name ~ " did not finish" }}</h2>
-      <p>Slipway signs in with the admin login, creates <code>{{ host.username }}</code>, authorizes its key, installs Docker and prepares <code>{{ host.deploy_root }}</code>.{% if host.setup_running %} This takes a few minutes.{% endif %}</p></div>
+      <p>{% if unraid %}Slipway signs in as root once, authorizes its key, and checks Docker and <code>{{ host.deploy_root }}</code>.{% else %}Slipway signs in with the admin login, creates <code>{{ host.username }}</code>, authorizes its key, installs Docker and prepares <code>{{ host.deploy_root }}</code>.{% if host.setup_running %} This takes a few minutes.{% endif %}{% endif %}</p></div>
     <span class="spacer"></span><span class="badge" data-setup-status></span>
   </div>
   <div class="card-body stack" style="gap: 14px">
@@ -74,16 +74,16 @@
     {% if unraid %}
     {# Unraid signs in as root, runs its own Docker, and its shares already exist: only the key is missing. /root/.ssh is
        on the flash drive (Unraid 6.9 and later), so the key survives a restart. #}
-    <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys</pre><button class="btn" data-copy-target="#install-cmd">{{ icon("copy") }} Copy</button></div>
+    <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\n%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys</pre><button class="btn" data-copy-target="#install-cmd">{{ icon("copy") }} Copy</button></div>
     <div class="muted">Run it in Unraid's web terminal. SSH must be on (Settings, Management Access) and Docker running. Instances that use a compose file also need the Docker Compose Manager plugin from the Apps tab.</div>
     {% else %}
-    <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+    <div class="copy-row"><pre class="code" id="install-cmd">mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\n%s\n' {{ host.public_key|shquote }} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
 sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shquote }} {{ host.deploy_root|shquote }} && sudo usermod -aG docker {{ host.username|shquote }}</pre><button class="btn" data-copy-target="#install-cmd">{{ icon("copy") }} Copy</button></div>
     {% endif %}
     <div><strong>2.</strong> Click <em>Verify connection</em>. Slipway records the server's host key fingerprint and refuses to connect if it ever changes.</div>
     {% if can_setup and not host.setup_status %}
-    <div class="row wrap"><span class="muted">On an Ubuntu server, Slipway can do this for you, and install Docker, with a one-time admin login.</span>
-      <button class="btn btn-sm" data-open="setup-host">{{ icon("key", "i-sm") }} Set up with an admin login</button></div>
+    <div class="row wrap"><span class="muted">{% if unraid %}Slipway can do this for you with root's password, used once and not stored.{% else %}On an Ubuntu server, Slipway can do this for you, and install Docker, with a one-time admin login.{% endif %}</span>
+      <button class="btn btn-sm" data-open="setup-host">{{ icon("key", "i-sm") }} {{ "Sign in once" if unraid else "Set up with an admin login" }}</button></div>
     {% endif %}
   </div>
 </section>
@@ -263,12 +263,17 @@ sudo mkdir -p {{ host.deploy_root|shquote }} && sudo chown {{ host.username|shqu
   <form method="post" action="/js-required" data-form="POST /api/v1/hosts/{{ host.id }}/setup" data-then="reload" data-success="Setup started">
     <div class="modal-head"><h2>Set up {{ host.name }}</h2><button class="icon-btn" type="button" data-close aria-label="Close">{{ icon("x") }}</button></div>
     <div class="modal-body">
+      {% if unraid %}
+      <p>Slipway signs in to <span class="mono">{{ host.address }}</span> once as root, authorizes its key, and checks that Docker runs and <code>{{ host.deploy_root }}</code> is there. The password is not stored.</p>
+      <div class="field"><label for="sh-pw">Root password</label><input class="input" id="sh-pw" name="admin_password" type="password" autocomplete="off" required></div>
+      {% else %}
       <p>Slipway signs in to <span class="mono">{{ host.address }}</span> once, creates <code>{{ host.username }}</code> if it does not exist, authorizes its key, installs Docker and prepares <code>{{ host.deploy_root }}</code>. Ubuntu only. The login is not stored.</p>
       <div class="form-grid">
         <div class="field"><label for="sh-user">Admin user</label><input class="input mono" id="sh-user" name="admin_username" value="root" autocomplete="off" required pattern="[a-z_][a-z0-9_.\-]*"></div>
         <div class="field"><label for="sh-pw">Admin password</label><input class="input" id="sh-pw" name="admin_password" type="password" autocomplete="off" required></div>
       </div>
       <span class="help">Root, or a user that can use <code>sudo</code>.</span>
+      {% endif %}
     </div>
     <div class="modal-foot"><button class="btn" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit">Set up</button></div>
   </form>

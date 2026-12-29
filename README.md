@@ -157,11 +157,17 @@ is given a folder of its own.
 **Disk space** on the host pages is that of the disk holding Docker's data. When the default folder is on another
 disk (the array on Unraid, say) both are shown.
 
-**Adding an Unraid server:** pick *Unraid* as the operating system in **Add Host**. The SSH user becomes `root` (the
-only one Unraid lets sign in) and the default folder `/mnt/user/appdata`. Turn on Docker, and SSH under Settings →
-Management Access, then paste the command Slipway shows into Unraid's web terminal; it only authorizes Slipway's key,
-which Unraid 6.9 and later keep on the flash drive. Instances that use a compose file also need the Docker Compose
-Manager plugin (Apps tab). The one-time admin login is for new Ubuntu servers only.
+**Setting a server up with a one-time login:** instead of the steps above, choose *New server* and enter an admin
+password. On Ubuntu Slipway creates the SSH user, authorizes its key, installs Docker and creates the deploy root. The
+password is used once and never stored. If a setup stops, the host page says why and offers *Try again*.
+
+**Adding an Unraid server:** turn on Docker, and SSH under Settings → Management Access, then pick *Unraid* as the
+operating system in **Add Host**. The SSH user becomes `root` (the only one Unraid lets sign in) and the default
+folder `/mnt/user/appdata`. With *Sign in once* you enter root's password: Slipway authorizes its key, checks that
+Docker runs and that the default folder is on a disk (creating it if it is missing), and changes nothing else. With
+*Connect it yourself* you paste the command it shows, which only authorizes the key, into Unraid's web terminal.
+Unraid 6.9 and later keep the key on the boot device, so it survives a restart. Instances that use a compose file need
+Docker Compose; the setup log says when it is missing (install the Docker Compose Manager plugin from the Apps tab).
 
 **Unraid** keeps only `/mnt` and `/boot` across a restart; the rest of the filesystem lives in RAM. Slipway
 recognizes Unraid when it checks the host (`/etc/unraid-version`). A new Unraid host whose deploy root is still
