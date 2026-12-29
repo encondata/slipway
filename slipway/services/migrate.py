@@ -317,7 +317,8 @@ async def build_plan(
         if working_dir:
             plan.notes.append(
                 f"Files in {working_dir} that the containers don't mount (the compose file, .env, build files) are "
-                f"not copied: the new host uses the repository's compose file ({instance.compose_file}) and the "
+                f"not copied: the new host uses the {'edited' if instance.compose_text else "repository's"} compose file "
+                f"({instance.compose_file}) and the "
                 "instance's variables")
     if trial:
         plan.notes.append(

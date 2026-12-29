@@ -68,6 +68,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, null, select, update
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from slipway import __version__
@@ -131,6 +132,8 @@ MAX_LINE_CHARS = ssh.MAX_LINE_CHARS  # per line of the stored log, as LogSink cl
 FINISH_RETRY_DELAYS: tuple[float, ...] = (0.5, 1, 2, 4, 8, 15, 30)
 
 ENV_UNREADABLE = "Environment variables could not be decrypted; re-enter them on the instance and deploy again"
+COMPOSE_UNREADABLE = ("The compose file edited in Slipway could not be decrypted (wrong SLIPWAY_ENCRYPTION_KEY?); edit it "
+                      "again on the instance, or go back to the repository's file, and deploy again")
 # A member's variables are its environment's (phase 3 §6): they are re-entered there.
 ENV_UNREADABLE_MEMBER = ("{env}'s environment variables could not be decrypted; re-enter them in the environment's "
                          "settings and run this again")
@@ -544,6 +547,37 @@ def compose_env_command(instance: Instance, release_dir: str) -> str:
         f"cat {q(paths.slipway_env_file)}; }} > {merged} && "
         f"mv -f {merged} {env} && ln -sfn {env} .env"
     )
+
+
+REPO_COMPOSE_SUFFIX = ".slipway-repo"  # the repository's own compose file, once the edited one took its place
+
+
+def compose_digest(text: str) -> str:
+    """What ``Instance.compose_base`` holds: the repository's compose file, to see whether it changed since."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _compose_file_paths(instance: Instance, release_dir: str) -> tuple[str, str]:
+    path = posixpath.normpath(posixpath.join(release_dir, instance.compose_file))
+    return path, path + REPO_COMPOSE_SUFFIX
+
+
+def set_repo_compose_aside_command(instance: Instance, release_dir: str) -> str:
+    """Make way for the edited compose file: move the repository's aside, once.
+
+    Running it again on the same release (a retry) leaves the repository's file as it was kept. An empty kept
+    file says the repository has none at that path.
+    """
+    path, kept = _compose_file_paths(instance, release_dir)
+    return (f"mkdir -p -- {q(posixpath.dirname(path))} && if [ ! -e {q(kept)} ]; then "
+            f"if [ -f {q(path)} ]; then mv -f -- {q(path)} {q(kept)}; else : > {q(kept)}; fi; fi")
+
+
+def restore_repo_compose_command(instance: Instance, release_dir: str) -> str:
+    """Undo ``set_repo_compose_aside_command`` in a release that is used again without an edited file."""
+    path, kept = _compose_file_paths(instance, release_dir)
+    return (f"if [ -s {q(kept)} ]; then mv -f -- {q(kept)} {q(path)}; "
+            f"elif [ -e {q(kept)} ]; then rm -f -- {q(path)} {q(kept)}; fi")
 
 
 def build_commands(
@@ -2046,6 +2080,7 @@ class _Job:
     provider: str | None = None
     provision: Any = None
     status_before: str | None = None  # the instance's status when the job started (it is deploying from then on)
+    compose_lost: bool = False  # the instance's edited compose file is stored but can't be decrypted
     runner_said: bool = False  # the log said which slot runs the managed data's commands (P4 §10.4 rule 2)
     stored: Any = None  # a managed owner job's copies of Slipway-kept backups on the runner (AsyncExitStack)
 
@@ -2056,6 +2091,14 @@ class _Job:
     @property
     def data_owner(self) -> Instance:
         return self.owner if self.owner is not None else self.instance
+
+
+async def compose_unreadable(db: AsyncSession, instance: Instance) -> bool:
+    """True when an edited compose file is stored but can't be decrypted: it loads as None while the column is
+    set. Deploying then would quietly run the repository's file instead."""
+    if instance.build_source != BuildSource.COMPOSE or instance.compose_text is not None:
+        return False
+    return bool(await db.scalar(select(Instance.compose_text.is_not(None)).where(Instance.id == instance.id)))
 
 
 async def _start(deployment_id: uuid.UUID) -> _Job | None:
@@ -2098,7 +2141,8 @@ async def _start(deployment_id: uuid.UUID) -> _Job | None:
         options = dict(dep.options or {})
         never_live = instance.current_commit_sha is None
         job = _Job(instance=instance, branch=dep.branch, user=dep.triggered_by, env=env, secrets=secrets, steps=[],
-                   retry=retry, deployment_id=dep.id, kind=kind, options=options, never_live=never_live)
+                   retry=retry, deployment_id=dep.id, kind=kind, options=options, never_live=never_live,
+                   compose_lost=await compose_unreadable(db, instance))
         members: dict[str, Instance] = {}
         if environment is not None:
             members = await environments.members(db, environment)
@@ -2453,7 +2497,10 @@ async def _port_variables_source(
     except (DeployError, ssh.SSHError):
         pass
     path = posixpath.normpath(instance.compose_file)
-    if tarball is not None:
+    text: str | None
+    if instance.compose_text is not None:  # the archive holds the repository's file, not the one that runs
+        text = instance.compose_text
+    elif tarball is not None:
         text = await asyncio.to_thread(read_source_file, tarball, path)
     else:  # a retry reusing its release: read it there
         text = await _read_release_file(remote, release, path)
@@ -2931,6 +2978,7 @@ async def _install_compose(
     paths = paths_for(instance)
     env = job.env or {}
     async with steps.step("settings"):
+        await _place_compose_file(remote, instance, run, sink)
         await remote.write_text(paths.slipway_env_file, render_compose_env(env))
         await sink.line(f"Wrote {len(env)} environment variable(s) to {paths.slipway_env_file}")
         await _claimed_state(remote, instance, run)
@@ -2949,6 +2997,25 @@ async def _install_compose(
     async with steps.step("start"):
         await _run_commands(remote, instance, start, run, sink)
     return None
+
+
+async def _place_compose_file(remote: ssh.RemoteSession, instance: Instance, run: _Run, sink: LogSink) -> None:
+    """Put the compose file edited in Slipway where the release has the repository's, so every command that runs
+    the release (now, and Start and Stop later) uses it, and its relative paths still resolve. Without one, a
+    release used again by a retry gets the repository's file back; a new release runs no command here."""
+    if instance.compose_text is None:
+        if run.tarball is None:
+            await remote.run(restore_repo_compose_command(instance, run.release), timeout=60)
+        return
+    path, _ = _compose_file_paths(instance, run.release)
+    await remote.run(set_repo_compose_aside_command(instance, run.release), timeout=60)
+    await remote.write_text(path, instance.compose_text)
+    await sink.line(f"Using the compose file edited in Slipway in place of the repository's {instance.compose_file}")
+    if instance.compose_base and run.tarball is not None:
+        theirs = await asyncio.to_thread(read_source_file, run.tarball, posixpath.normpath(instance.compose_file))
+        if theirs is not None and compose_digest(theirs) != instance.compose_base:
+            await sink.line(f"Warning: the repository's {instance.compose_file} has changed since it was edited here; "
+                            "this deploy uses the edited one")
 
 
 def compose_build_command(instance: Instance, release_dir: str, *, override: str | None = None,
@@ -6854,6 +6921,8 @@ async def _pipeline(
         raise DeployError(f"Slipway can't run {data.kind_label(job.kind)} jobs this way")
     if job.env is None:
         raise DeployError(_env_unreadable(job))
+    if job.compose_lost:
+        raise DeployError(COMPOSE_UNREADABLE)
     if instance.build_source == BuildSource.IMAGE:
         return await _image_pipeline(deployment_id, job, sink, steps, connect)
     token, source = github_token_for(job.user)

@@ -1757,7 +1757,7 @@
       const manifestFile = field("manifest_file");
       set("source", image ? "Container image"
         : app ? `App (${(manifestFile && manifestFile.value) || "slipway.yml"})`
-        : compose ? `docker compose (${(composeFile && composeFile.value) || "docker-compose.yml"})`
+        : compose ? `docker compose (${(composeFile && composeFile.value) || "docker-compose.yml"}${$("[data-compose-edited]:not([hidden])", form) ? ", edited" : ""})`
         : `Dockerfile (${(dockerfile && dockerfile.value) || "Dockerfile"})`);
       set("host", host ? host.dataset.label : "");
       set("name", data.name);
@@ -2328,6 +2328,132 @@
     };
     form.addEventListener("change", check);
     check();
+  }
+
+  // ------------- the compose file itself ([data-compose-file], _compose_editor.html)
+  // "Show the compose file" reads it from the repository (GET /repositories/{id}/compose-file). Changing the text
+  // makes it the instance's own version, sent as compose_text with the digest of the repository's file it was
+  // edited from (compose_base); "" goes back to the repository's. The hidden fields are only enabled when there is
+  // something to send, so a form saved without touching the file leaves it as it is.
+  function wireComposeFile(box) {
+    const form = box.closest("form");
+    const repoSelect = form && $(box.dataset.repoSelect, form);
+    const branchSelect = form && $(box.dataset.branchSelect, form);
+    const fileInput = form && $('[name="compose_file"]', form);
+    if (!repoSelect || !branchSelect || !fileInput) return;
+    const part = (name) => $(`[data-compose-${name}]`, box);
+    const toggle = part("toggle"), panel = part("panel"), area = part("text"), status = part("status");
+    const badge = part("edited"), moved = part("changed"), theirs = part("theirs"), resetBtn = part("reset"), lost = part("lost");
+    const sentText = $('[name="compose_text"]', box), sentBase = $('[name="compose_base"]', box);
+    const editing = box.dataset.editing !== undefined;
+    const saved = box.dataset.saved !== undefined ? { text: area.value, base: box.dataset.base || "" } : null;
+    const lf = (s) => s.replace(/\r\n?/g, "\n"); // as a textarea gives its value back
+    let mine = saved; // the edited version {text, base}, or null: the repository's file
+    let cleared = false; // a saved version that can't be read is to be dropped
+    let drafts = new Map(); // a new instance's edits, by repository and path, so picking another keeps them
+    let draftKey = "";
+    let info = null; // the repository's file {key, path, branch, found, text, digest}, or {key, error}
+    let seq = 0;
+
+    const fileKey = () => [repoSelect.value, fileInput.value.trim()].join("\n");
+    const buildSource = () => {
+      const el = $('[name="build_source"]:checked', form) || $('[name="build_source"]:not([type=radio])', form);
+      return el ? el.value : "";
+    };
+    const say = (html, bad) => { status.innerHTML = html; status.style.color = bad ? "var(--error-text)" : ""; };
+
+    const render = (write) => {
+      const known = info && !info.error;
+      const path = esc(fileInput.value.trim());
+      badge.hidden = !mine;
+      const send = editing ? cleared || Boolean(mine) !== Boolean(saved)
+        || Boolean(mine && (mine.text !== saved.text || mine.base !== saved.base)) : Boolean(mine);
+      sentText.disabled = !send;
+      sentText.value = mine ? mine.text : "";
+      sentBase.disabled = !(send && mine && mine.base);
+      sentBase.value = mine ? mine.base : "";
+      if (write) {
+        const text = mine ? mine.text : known && info.found ? lf(info.text) : "";
+        if (area.value !== text) area.value = text;
+      }
+      area.readOnly = !mine && !known; // nothing to edit until the repository's file is here
+      resetBtn.disabled = !mine && !(lost && !cleared);
+      if (lost) lost.hidden = cleared || Boolean(mine);
+      const newer = Boolean(mine && mine.base && known && info.found && info.digest !== mine.base);
+      moved.hidden = !newer;
+      theirs.textContent = newer ? info.text : "";
+      if (info && info.error) {
+        say(`${mine ? "Deploys use your version. " : ""}Slipway could not read the repository's <code>${path}</code>: ${esc(info.error)}`, !mine);
+      } else if (mine) {
+        say(`Edited: deploys use this version in place of the repository's <code>${path}</code>.`);
+      } else if (!known) {
+        say(repoSelect.value && branchSelect.value && path ? `Reading <code>${path}</code>...` : "Choose a repository, a branch and the compose file's path to see it.");
+      } else if (!info.found) {
+        say(`The repository has no <code>${path}</code> on <code>${esc(info.branch)}</code>. Correct the path above, or write the file here.`, true);
+      } else if (!area.value.trim()) {
+        say("Empty: deploys use the repository's file.");
+      } else {
+        say(`<code>${path}</code> on <code>${esc(info.branch)}</code>, as it is in the repository. Edit it here to deploy your own version.`);
+      }
+    };
+    const setMine = (value, write) => {
+      mine = value;
+      if (!editing) { if (value) drafts.set(draftKey, value); else drafts.delete(draftKey); }
+      render(write);
+    };
+    const refresh = async () => {
+      if (!editing && fileKey() !== draftKey) {
+        const before = mine;
+        draftKey = fileKey();
+        mine = drafts.get(draftKey) || null;
+        if (before !== mine) { render(true); box.dispatchEvent(new Event("input", { bubbles: true })); } // the preview names it
+      }
+      panel.hidden = !toggle.checked;
+      if (!toggle.checked || buildSource() !== "compose") return;
+      const branch = branchSelect.value, file = fileInput.value.trim();
+      const key = [repoSelect.value, branch, file].join("\n");
+      if (info && info.key === key) { render(true); return; }
+      const turn = ++seq;
+      info = null;
+      render(true);
+      if (!repoSelect.value || !branch || !file) return;
+      let found;
+      try {
+        found = await api("GET", `/api/v1/repositories/${repoSelect.value}/compose-file?branch=${encodeURIComponent(branch)}&compose_file=${encodeURIComponent(file)}`);
+      } catch (err) {
+        found = { error: err.message };
+      }
+      if (turn !== seq) return;
+      info = { ...found, key, branch };
+      render(true);
+    };
+
+    area.addEventListener("input", () => {
+      const text = area.value;
+      const known = info && !info.error && info.found;
+      if (!text.trim() || (known && text === lf(info.text))) { setMine(null, false); return; }
+      const base = mine ? mine.base : known ? info.digest : "";
+      setMine({ text, base }, false);
+    });
+    resetBtn.addEventListener("click", () => {
+      if (mine && !confirm("Discard your version of the compose file and use the repository's?")) return;
+      if (lost) cleared = true;
+      setMine(null, true);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    part("keep").addEventListener("click", () => { if (mine && info && info.digest) setMine({ text: mine.text, base: info.digest }, false); });
+    toggle.addEventListener("change", () => { if (info && info.error) info = null; }); // showing it again tries again
+    form.addEventListener("change", refresh);
+    form.addEventListener("reset", () => { // the claim dialog opening for another project
+      seq += 1;
+      info = null;
+      mine = saved;
+      drafts = new Map();
+      draftKey = "";
+      render(true);
+      setTimeout(refresh, 0); // once the fields are back to their defaults
+    });
+    refresh();
   }
 
   // ------------------------------------------------ preflight (services/preflight.py)
@@ -3957,6 +4083,7 @@
     $$("[data-repo-import]").forEach(wireRepoImport);
     $$("select[data-repo-switch]").forEach(wireRepoSwitch);
     $$("[data-compose-env]").forEach(wireComposeEnv);
+    $$("[data-compose-file]").forEach(wireComposeFile);
     $$("[data-app-form]").forEach(wireAppForm);
     $$("form[data-account-form]").forEach(wireAccountForm);
     $$("form[data-preview-form]").forEach(wirePreview);

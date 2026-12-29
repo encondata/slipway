@@ -234,6 +234,8 @@ async def claim(host_id: uuid.UUID, body: ClaimIn, ctx: Claimer, request: Reques
         fields = dict(
             build_source=BuildSource.COMPOSE,
             compose_file=_compose_file(body, group, repo),
+            compose_text=body.compose_text or None,
+            compose_base=body.compose_base if body.compose_text else None,
             compose_project_name=group.project,
             ports=[], volumes=[], port_overrides=[],
             published_ports=discovery.published_rows(group),
