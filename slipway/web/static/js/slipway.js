@@ -44,7 +44,8 @@
  * Host setup:
  *   <section data-host-setup="/api/v1/hosts/<id>/setup">  (follows Slipway setting up a new server)
  *   <section data-refresh-while="installing">             (reloads every 5 s while Tideline's log agent is installed or removed)
- *   <form data-migrate-form="<check url>">                (Check shows what a migration copies; Migrate sends the unticked items as skip)
+ *   <form data-migrate-form="<check url>">                (Check shows what a migration copies; Migrate sends the unticked items as skip,
+ *                                                          and force when Migrate anyway is ticked past a Switchyard problem)
  *
  * Analytics:
  *   <div class="chart-plot" data-chart='{...}'>             (chart tooltips on hover and from the keyboard)
@@ -1480,13 +1481,16 @@
     const conflicts = items.filter((i) => i.conflict);
     const total = items.reduce((n, i) => n + (i.size_kb || 0), 0);
     const summary = $("[data-migrate-summary]", form);
+    const force = $("[data-migrate-force]", form);
+    const waiting = Boolean(plan.proxy_problem) && !(force && force.checked);
     if (summary) {
       summary.textContent = plan.problems.length || conflicts.length
         ? "Fix or untick what is marked before migrating."
+        : waiting ? "Settle Switchyard and check again, or tick Migrate anyway."
         : trial ? `Slipway copies about ${sizeText(total)} to ${plan.target} while it keeps running on ${plan.source}, then builds, starts and checks it there.`
         : `${plan.running ? "It is stopped while " : "Slipway copies "}about ${sizeText(total)} ${plan.running ? "is copied, then built and started on " + plan.target + "." : "to " + plan.target + ", then builds and starts it there."}`;
     }
-    submit.disabled = Boolean(plan.problems.length || conflicts.length);
+    submit.disabled = Boolean(plan.problems.length || conflicts.length || waiting);
   }
 
   function renderMigratePlan(form, plan) {
@@ -1500,8 +1504,11 @@
     }).join("");
     const list = (items, cls) => items.length
       ? `<div class="callout ${cls}"><ul style="margin: 0; padding-left: 18px">${items.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : "";
+    const proxy = plan.proxy_problem
+      ? `<div class="callout warning"><div class="stack" style="gap: 8px"><div>${esc(plan.proxy_problem)}.</div>` +
+        `<label class="check"><input type="checkbox" name="force" data-migrate-force><span><strong>Migrate anyway</strong> <span class="subtle">· if Switchyard still can't take them at the end, the hostnames stop working until you use Sync proxy on this page</span></span></label></div></div>` : "";
     box.innerHTML =
-      list(plan.problems, "error") +
+      list(plan.problems, "error") + proxy +
       `<div class="subtle">From <span class="mono">${esc(plan.source_dir)}</span> on ${esc(plan.source)} to <span class="mono">${esc(plan.target_dir)}</span> on ${esc(plan.target)}. Ticked items are copied; an unticked one is left on ${esc(plan.source)}, and the new host's own is used.</div>` +
       `<div class="stack" style="gap: 8px">${rows}</div>` +
       list(plan.notes, "primary") +
@@ -1536,7 +1543,7 @@
   document.addEventListener("change", (ev) => {
     const form = ev.target.closest("form[data-migrate-form]");
     if (!form) return;
-    if (ev.target.matches("[data-migrate-item]")) return migrateState(form);
+    if (ev.target.matches("[data-migrate-item], [data-migrate-force]")) return migrateState(form);
     if (ev.target.matches("[data-migrate-input]")) {
       form._plan = null;
       $("[data-migrate-plan]", form).hidden = true;

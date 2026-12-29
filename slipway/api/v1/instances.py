@@ -1046,7 +1046,7 @@ async def migrate_check(instance_id: uuid.UUID, body: MigrateIn, ctx: Migrator, 
         raise _ssh_error(exc) from exc
     except deployer.DeployError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    out = plan.out(set(body.skip))
+    out = plan.out(set(body.skip), force=body.force)
     if instance.claim_pending and not body.trial and commit is None:
         out["notes"].insert(0, f"No trial run to {target.name} has succeeded yet. A trial run copies the data and "
                                f"starts {instance.name} there while it keeps running on {instance.host.name}: run "
@@ -1067,6 +1067,8 @@ async def migrate_instance(instance_id: uuid.UUID, body: MigrateIn, ctx: Migrato
     if body.trial:
         migration.update(trial=True, keep=body.keep, prev_status=str(instance.status))
     else:
+        if body.force:
+            migration["force"] = True
         commit = await migrate.trial_commit(db, instance, target.id)
         if commit:
             migration["commit"] = commit  # a claimed instance: exactly what its trial run built and checked
@@ -1078,7 +1080,8 @@ async def migrate_instance(instance_id: uuid.UUID, body: MigrateIn, ctx: Migrato
                      summary=summary, details=migration)
     else:
         audit.record(db, "instance.migrate", actor=ctx.user, target=instance, request=request,
-                     summary=f"Migrate {instance.name} from {instance.host.name} to {target.name}", details=migration)
+                     summary=f"Migrate {instance.name} from {instance.host.name} to {target.name}"
+                     + (", even if Switchyard can't take its hostnames" if body.force else ""), details=migration)
     return await _submit(db, dep, instance)
 
 

@@ -8,12 +8,14 @@ import uuid
 from contextlib import asynccontextmanager
 
 import asyncssh
+import httpx
 import pytest
 
 from slipway.db.session import get_sessionmaker
-from slipway.models import Deployment, Host, Instance, Repository
-from slipway.services import deployer, migrate, ssh
+from slipway.models import AppSetting, Deployment, Host, Instance, Repository
+from slipway.services import deployer, migrate, ssh, switchyard
 from tests.conftest import login, make_user
+from tests.fake_switchyard import KEY, FakeSwitchyard
 from tests.test_deployer import SHA, FakeGitHub, FakeRemote
 
 MOUNTS = (
@@ -142,6 +144,22 @@ async def test_plan_reports_a_taken_folder_and_missing_docker():
     assert any("Docker is not running on new" in p for p in plan.problems)
     assert any("/srv/slipway/web-prod already exists on new" in p for p in plan.problems)
     assert "already exists on new" in next(i for i in plan.items if i.kind == "volume" and i.copy).conflict
+
+
+@pytest.mark.parametrize("hint", ["Run 'docker run --help' for more information", "See 'docker run --help'."])
+async def test_plan_gives_dockers_reason_not_its_help_hint(hint):
+    _, inst_id, _, dst_id = await _seed()
+    said = ('docker: Error response from daemon: invalid mount config for type "bind": bind source path does not '
+            f"exist: /srv/web/uploads\n\n{hint}\n")
+
+    class Refusing(Remote):
+        async def run(self, command, **kw):
+            return (125, said) if "elif [ -f /m/$i ]" in command else await super().run(command, **kw)
+
+    src = Refusing(responses=source_remote().responses)
+    plan = await migrate.build_plan(await _get(Instance, inst_id), await _get(Host, dst_id), None, src, Remote())
+    problem = next(p for p in plan.problems if "Could not look at" in p)
+    assert "bind source path does not exist: /srv/web/uploads" in problem and "--help" not in problem
 
 
 def test_copy_commands_preserve_owners_and_never_create_on_the_source():
@@ -519,3 +537,80 @@ async def test_a_restart_during_a_migration_says_where_the_instance_is():
     assert dep.status == "failed"
     assert "during a migration. web still belongs to old, but it may be stopped there" in dep.error
     assert "Anything copied to new was left there" in dep.error
+
+
+# --------------------------------------------------------- Switchyard can't take the hostnames
+
+
+ROUTE = {"hostname": "app.example.com", "service": None, "container": 3000, "tls_mode": "auto"}
+
+
+@pytest.fixture
+async def sy(monkeypatch):
+    """A Switchyard with someone else's change waiting; ``sy.down`` puts a proxy's empty 502 in front of it."""
+    fake = FakeSwitchyard()
+    fake.down = False
+    monkeypatch.setattr(switchyard, "transport_factory", lambda: httpx.MockTransport(
+        lambda req: httpx.Response(502) if fake.down else fake.handle(req)))
+    async with get_sessionmaker()() as db:
+        db.add(AppSetting(key=switchyard.SETTING_KEY, value={"url": "https://sy.example.test"}, secret=KEY))
+        await db.commit()
+    return fake
+
+
+async def _migrate(dep_id, src, dst):
+    await deployer.run_deployment(dep_id, connect=_connect({"10.0.0.1": src, "10.0.0.2": dst}), github=FakeGitHub)
+    return await _get(Deployment, dep_id)
+
+
+async def test_switchyard_blocks_a_migration_unless_forced(sy):
+    sy.down = True
+    dep_id, inst_id, src_id, dst_id = await _seed(routes=[ROUTE])
+    src = source_remote()
+    plan = await migrate.build_plan(await _get(Instance, inst_id), await _get(Host, dst_id), None, src, Remote())
+    assert plan.problems == [] and "Switchyard itself did not answer" in plan.proxy_problem
+    assert plan.blocking(set()) == [plan.proxy_problem] and plan.blocking(set(), force=True) == []
+
+    dep = await _migrate(dep_id, src, Remote())
+    assert dep.status == "failed" and dep.error.startswith("Nothing was changed. Switchyard can't take the hostnames")
+    assert (await _get(Instance, inst_id)).host_id == src_id and not any("docker stop" in c for c in src.commands)
+
+
+@pytest.mark.parametrize("down", [True, False])
+async def test_a_forced_migration_moves_and_says_the_hostnames_are_behind(sy, down):
+    sy.down = down
+    sy.someone_edits()
+    dep_id, inst_id, _, dst_id = await _seed(routes=[ROUTE], migration_extra={"force": True})
+    dep = await _migrate(dep_id, source_remote(), Remote())
+    assert dep.status == "succeeded", dep.log
+    assert "Migrating anyway, as asked" in dep.log and "Not on new yet: app.example.com" in dep.log
+    proxy = next(s for s in dep.steps if s["key"] == "proxy")
+    assert proxy["status"] == "warning" and "app.example.com" in proxy["note"]
+    inst = await _get(Instance, inst_id)
+    assert inst.host_id == dst_id and inst.proxy_entries[0]["state"] == ("error" if down else "staged")
+    assert sy.applies == []  # someone else's waiting change is never taken live
+
+
+async def test_force_passes_over_nothing_but_switchyard(sy):
+    sy.down = True
+    dep_id, inst_id, src_id, _ = await _seed(routes=[ROUTE], migration_extra={"force": True})
+    dep = await _migrate(dep_id, source_remote(), Remote(responses={"docker version --format .": "folder\n"}))
+    assert dep.status == "failed" and "already exists on new" in dep.error
+    assert (await _get(Instance, inst_id)).host_id == src_id
+
+
+async def test_api_check_and_queue_with_force(client, monkeypatch, sy):
+    sy.down = True
+    dep_id, inst_id, _, dst_id = await _seed(routes=[ROUTE])
+    async with get_sessionmaker()() as db:
+        await db.delete(await db.get(Deployment, dep_id))
+        await db.commit()
+    monkeypatch.setattr(ssh, "open_session", _connect({"10.0.0.1": source_remote(), "10.0.0.2": Remote()}))
+    monkeypatch.setattr(deployer.runner, "submit", lambda dep, keys: None)
+    await _api_client(client)
+    url = f"/api/v1/instances/{inst_id}/migrate"
+    plan = (await client.post(f"{url}/check", json={"host_id": str(dst_id)})).json()
+    assert plan["problems"] == [] and plan["blocking"] == [plan["proxy_problem"]]
+    assert (await client.post(f"{url}/check", json={"host_id": str(dst_id), "force": True})).json()["blocking"] == []
+    r = await client.post(url, json={"host_id": str(dst_id), "force": True})
+    assert r.status_code == 202 and r.json()["options"]["migration"]["force"] is True

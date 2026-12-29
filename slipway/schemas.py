@@ -847,6 +847,9 @@ class MigrateIn(BaseModel):
     # containers, then remove the trial copy, or keep it running there (``keep``) to look at until it is removed.
     trial: bool = False
     keep: bool = False
+    # Migrate even though Switchyard can't take the hostnames now: they keep pointing at the old host, whose
+    # containers are stopped, until a later sync. Passes over nothing else. A trial never touches Switchyard.
+    force: bool = False
 
     @field_validator("deploy_dir")
     @classmethod
